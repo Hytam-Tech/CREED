@@ -1,0 +1,16 @@
+AGENTS.md
+/target
+*.env
+*.env.*
+!.env.example
+/loot
+loot/
+wordlists/
+valid_creds.txt
+valid_creds.*.txt
+findings.txt
+temp_*
+.creed_cache.txt
+.creed_cache.txt*
+loot_archive_old/
+loot.p3
