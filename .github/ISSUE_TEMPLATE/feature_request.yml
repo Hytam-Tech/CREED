@@ -1,0 +1,36 @@
+name: Feature request
+description: Suggest a new check, flag, or improvement.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Keep it aligned with the tool: a request is only in scope if it makes a
+        finding more correct, faster, or quieter. Detection only — no exploitation.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do that Creed cannot do today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like to see
+      description: The flag, check, or behavior you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: proof
+    attributes:
+      label: How it would prove the finding
+      description: If it is a new check — how does it confirm a real hit and stay silent otherwise?
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false

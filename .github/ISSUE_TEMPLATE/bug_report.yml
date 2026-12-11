@@ -1,0 +1,49 @@
+name: Bug report
+description: Something crashed, hung, or did the wrong thing.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For a **bad finding** (false positive or negative),
+        use the "Bad finding" template instead. For a security bug in Creed
+        itself, use the private link on the previous page — do not file it here.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, what you got instead.
+      placeholder: |
+        I ran `creed web scan ...`. I expected X. Instead it did Y.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Exact command or steps to reproduce
+      description: The full command, or the smallest set of steps that shows it.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      description: Paste the output, stack trace, or error. Remove any target that is not yours.
+      render: shell
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Creed version
+      description: Output of `creed --version`.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and architecture
+      placeholder: e.g. Ubuntu 24.04 x86_64, macOS 15 arm64
+    validations:
+      required: true
