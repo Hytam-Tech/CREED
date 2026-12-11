@@ -1,0 +1,48 @@
+name: Bad finding (false positive or negative)
+description: Creed reported something that is not real, or missed something it should catch.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Correctness is the whole point of this tool. A finding that cannot be
+        reproduced is a bug, and a miss on a case we claim to cover is a bug too.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of bad finding
+      options:
+        - False positive — Creed reported something that is not real
+        - False negative — Creed missed something it should have caught
+    validations:
+      required: true
+  - type: textarea
+    id: finding
+    attributes:
+      label: The finding
+      description: The exact title, severity, host, and URL Creed printed (or the case it should have caught).
+    validations:
+      required: true
+  - type: textarea
+    id: why-wrong
+    attributes:
+      label: Why it is wrong
+      description: The proof. A repro command, a response that shows it is a non-issue, or the evidence Creed missed.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command that produced it
+      description: The `creed` command, with any auth or scope flags.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Creed version
+      description: Output of `creed --version`.
+    validations:
+      required: true

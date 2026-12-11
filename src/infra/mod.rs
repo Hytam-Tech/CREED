@@ -4,3 +4,4 @@ pub mod queries;
 pub mod regex_parser;
 pub mod signing;
 pub mod verifier;
+pub mod web;

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Hytam-Tech/CREED/security/advisories/new
+    about: Report vulnerabilities privately. Never open a public issue for a security bug.
+  - name: Read the usage guide
+    url: https://github.com/Hytam-Tech/CREED#readme
+    about: Install, quick start, every flag, and what Creed checks for.

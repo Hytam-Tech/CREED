@@ -1,3 +1,4 @@
+mod cli;
 mod domain;
 mod infra;
 mod usecase;
@@ -26,25 +27,56 @@ fn reset_sigpipe() {
 fn reset_sigpipe() {}
 
 fn print_banner() {
-    let banner = r#"
-   ______ ____  ______ ______ ____ 
-  / ____// __ \/ ____// ____// __ \
- / /    / /_/ / __/  / __/  / / / /
-/ /___ / _, _/ /___ / /___ / /_/ / 
-\____//_/ |_/_____//_____//_____/  
-                                   
-    "#;
-    println!("{}", banner.bright_green().bold());
-    println!(
-        "{}",
-        "  [ CREED - Automated Exposure Assessment Tool ]"
-            .cyan()
-            .italic()
-    );
-    println!(
-        "{}",
-        "  ----------------------------------------------".bright_black()
-    );
+    const W: usize = 70;
+    const SPLIT_COL: usize = 23;
+    const RIGHT_BORDER: usize = 69;
+    const DEV_ROW: usize = 7;
+    const CYAN_START: usize = 16;
+    const CYAN_END: usize = 19;
+    const TAGLINE_ROW: usize = 9;
+    const TAG_TEXT_START: usize = 17;
+    const TAG_TEXT_END: usize = 53;
+
+    let wordmark = r#"┌────────────────────────────────────────────────────────────────────┐
+│     ▄▄██████│ ▀▄                                                   │
+│   ▄██▀      ├  ▀▄     ▄██████▀ ▄██████▄ ▄██████▀ ▄██████▀ ███████▄ │
+│  ███       █    ─═    ██       ██    ██ ██       ██       ██    ██ │
+│ ─███   ▄ █ █  ──══    ██       ██ ▀███▀ ██████▀  ██████▀  ██    ██ │
+│  ███ ▄ █ █ █    ─═    ██       ██  ▀██▄ ██       ██       ██    ██ │
+│   ▀██▄      ├  ▄▀     ▀██████▀ ██   ▀██ ▀██████▀ ▀██████▀ █▀ ████▀ │
+│     ▀▀██████│ ▄█▀                                                  │
+│                                                                    │
+│               [ Automated Exposure Assessment Tool ]               │
+└────────────────────────────────────────────────────────────────────┘"#;
+
+    for (row, line) in wordmark.lines().enumerate() {
+        let mut chars: Vec<char> = line.chars().collect();
+        chars.resize(W, ' ');
+        let cols = |r: std::ops::Range<usize>| -> String { chars[r].iter().collect() };
+
+        match row {
+            DEV_ROW => println!(
+                "{}{}{}",
+                cols(0..CYAN_START).bright_green().bold(),
+                cols(CYAN_START..CYAN_END).cyan(),
+                cols(CYAN_END..W).bright_green().bold(),
+            ),
+            1..=6 => println!(
+                "{}{}{}",
+                cols(0..SPLIT_COL).bright_green().bold(),
+                cols(SPLIT_COL..RIGHT_BORDER).bright_white().bold(),
+                cols(RIGHT_BORDER..W).bright_green().bold(),
+            ),
+            TAGLINE_ROW => println!(
+                "{}{}{}",
+                cols(0..TAG_TEXT_START).bright_green().bold(),
+                cols(TAG_TEXT_START..TAG_TEXT_END).bright_white().bold(),
+                cols(TAG_TEXT_END..W).bright_green().bold(),
+            ),
+            _ => println!("{}", cols(0..W).bright_green().bold()),
+        }
+    }
+    println!();
 }
 
 fn load_github_tokens() -> Vec<String> {
@@ -134,6 +166,9 @@ fn print_usage() {
         "    creed targets <file> [--strict] [--history[=N]]         Audit owner/repo list from a text file"
     );
     println!(
+        "    creed web scan|report ...                               Scan web hosts; see `creed web help`"
+    );
+    println!(
         "    --strict                                                Only display/save live-verified VALID keys"
     );
     println!(
@@ -202,6 +237,11 @@ fn print_help() {
         "  {:<40} {}",
         "targets <file>".bright_white(),
         "Audit an owner/repo list read from a text file"
+    );
+    println!(
+        "  {:<40} {}",
+        "web scan|report".bright_white(),
+        "Scan web hosts from an inventory; see `creed web help`"
     );
     println!();
     println!("{}", h("FLAGS"));
@@ -307,11 +347,17 @@ fn dedupe_repos(repos: Vec<String>) -> Vec<String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     reset_sigpipe();
+    // rustls carries both ring (pulled by reqwest) and aws-lc-rs (its default
+    // feature), so its automatic provider choice is ambiguous and `connect_async`
+    // panics. Pin the aws-lc-rs provider before any TLS client builds.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     dotenv().ok();
-    let raw_args: Vec<String> = env::args().collect();
-    let (args, flags) = parse_flags(raw_args);
-
     print_banner();
+    let raw_args: Vec<String> = env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("web") {
+        return cli::web::run(&raw_args[2..]).await;
+    }
+    let (args, flags) = parse_flags(raw_args);
 
     if flags.help || args.get(1).map(String::as_str) == Some("help") {
         print_help();

@@ -1,5 +1,6 @@
 AGENTS.md
 /target
+/.superpowers
 *.env
 *.env.*
 !.env.example
@@ -14,3 +15,9 @@ temp_*
 .creed_cache.txt*
 loot_archive_old/
 loot.p3
+/docs
+docs
+.docs
+
+# Web engagement output dirs (web scan|hunt|discover --engagement ./creed-*)
+creed-*/
