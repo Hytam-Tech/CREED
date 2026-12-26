@@ -145,3 +145,53 @@ fn diff_path_parsing_strips_b_prefix() {
     assert_eq!(parse_diff_path("a/old b/new"), "new");
     assert_eq!(parse_diff_path(""), "");
 }
+
+#[test]
+fn repo_name_validation_blocks_flags_and_traversal() {
+    assert!(is_valid_repo_name("Hytam-Tech/CREED"));
+    assert!(is_valid_repo_name("acme.org/app_1-2"));
+    assert!(!is_valid_repo_name("--upload-pack=sh/repo"));
+    assert!(!is_valid_repo_name("owner/-bad"));
+    assert!(!is_valid_repo_name("../etc/passwd"));
+    assert!(!is_valid_repo_name("a/b/c"));
+    assert!(!is_valid_repo_name("onlyowner"));
+}
+
+#[test]
+fn diff_filter_respects_include_docs_and_keeps_hunk_context() {
+    let diff = "\
+diff --git a/docs/runbook.md b/docs/runbook.md
+@@ -1,2 +1,3 @@
+ AWS_ACCESS_KEY_ID=AKIA9X8M7P6Q5R4S3T2U
++AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYz9k3mQ2vR8
+";
+    assert!(filter_diff_by_path_with(diff, false).is_empty());
+    let sections = filter_diff_by_path_with(diff, true);
+    assert_eq!(sections.len(), 1);
+    assert!(sections[0].1.contains("AWS_ACCESS_KEY_ID=AKIA"));
+    assert!(sections[0].1.contains("AWS_SECRET_ACCESS_KEY="));
+}
+
+#[test]
+fn plural_test_files_are_skipped_by_default_and_repo_urls_normalize() {
+    assert!(should_skip_path(Path::new(
+        "src/infra/regex_parser_tests.rs"
+    )));
+    assert!(should_skip_path(Path::new("pkg/auth_tests.go")));
+    assert!(should_skip_path(Path::new("web/app.tests.ts")));
+    assert!(should_skip_path(Path::new("spec/user_spec.rb")));
+    assert!(!should_skip_path_with(
+        Path::new("src/infra/regex_parser_tests.rs"),
+        true
+    ));
+
+    assert_eq!(
+        normalize_repo_name("https://github.com/luciaans/PoseStrip.git"),
+        "luciaans/PoseStrip"
+    );
+    assert_eq!(
+        normalize_repo_name("git@github.com:Hytam-Tech/CREED.git"),
+        "Hytam-Tech/CREED"
+    );
+    assert_eq!(normalize_repo_name("owner/repo/"), "owner/repo");
+}

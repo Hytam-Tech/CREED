@@ -631,4 +631,30 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn every_queried_provider_has_a_matching_regex_detector() {
+        let parser = crate::infra::regex_parser::RegexParser::new();
+        let detectors: Vec<String> = parser
+            .detector_names()
+            .into_iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        for provider in PROVIDERS {
+            if provider.name == "Generic" {
+                continue;
+            }
+            let needle = provider.name.to_ascii_lowercase();
+            let covered = detectors.iter().any(|detector| {
+                detector.contains(&needle)
+                    || (needle == "private keys" && detector.contains("private key"))
+                    || (needle == "google" && detector.contains("google cloud"))
+            });
+            assert!(
+                covered,
+                "provider '{}' is queried in queries.rs but has no matching detector in regex_parser.rs",
+                provider.name
+            );
+        }
+    }
 }

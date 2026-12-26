@@ -416,6 +416,7 @@ async fn run_on_with_seed(server: &MockServer, seed: Option<u64>) -> FixtureRun 
         verbose: false,
         depth: 0,
         max_pages: 10,
+        max_time: None,
         replay_cookies: true,
         auth_marker: Some(AUTH_MARKER.to_string()),
         auth: AuthContext::empty(),
@@ -426,6 +427,11 @@ async fn run_on_with_seed(server: &MockServer, seed: Option<u64>) -> FixtureRun 
         headless: false,
         seed,
         throttled: Arc::new(crate::infra::web::fetch::pace::ThrottleTracker::default()),
+        only_checks: Vec::new(),
+        exclude_checks: Vec::new(),
+        exclude_paths: Vec::new(),
+        wordlist: None,
+        ports: None,
     };
 
     let stats = scan_one(&deps, &config, target.clone()).await;
@@ -858,6 +864,58 @@ async fn a_credential_wall_root_is_skipped_not_audited() {
 }
 
 #[tokio::test]
+async fn origin_403_behind_cdn_still_probes_non_root_exposures() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .insert_header("cf-ray", "8a1b2c3d4e5f")
+                .insert_header("server", "cloudflare")
+                .insert_header("content-type", "application/json")
+                .set_body_string(r#"{"error":"directory listing forbidden"}"#),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.git/HEAD"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ref: refs/heads/main\n"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(404)
+                .insert_header("content-type", "text/html")
+                .set_body_string("not found"),
+        )
+        .with_priority(255)
+        .mount(&server)
+        .await;
+
+    let run = run_on(&server).await;
+    assert_eq!(run.stats.skipped, 0, "origin 403 must not abort host");
+    let found = titles(&run.findings);
+    assert!(
+        found.iter().any(|t| t.contains("Exposed .git/HEAD")),
+        "non-root exposure missed behind 403 root: {found:#?}"
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|t| t.contains("Missing Content-Security-Policy")),
+        "root-only header check should stay quiet on 403 root: {found:#?}"
+    );
+    let status = run
+        .store
+        .target_status(ENGAGEMENT_ID, HOST)
+        .await
+        .expect("target status");
+    assert_eq!(status.as_deref(), Some("partial"));
+}
+
+#[tokio::test]
 async fn pipeline_flags_idor_and_jwt_alg_none() {
     let server = MockServer::start().await;
     let marker = format!("<html><body>{AUTH_MARKER}</body></html>");
@@ -966,6 +1024,7 @@ async fn run_with_identities(
         verbose: false,
         depth: 0,
         max_pages: 10,
+        max_time: None,
         replay_cookies: false,
         auth_marker: Some(AUTH_MARKER.to_string()),
         auth,
@@ -976,6 +1035,11 @@ async fn run_with_identities(
         headless: false,
         seed: Some(1),
         throttled: Arc::new(crate::infra::web::fetch::pace::ThrottleTracker::default()),
+        only_checks: Vec::new(),
+        exclude_checks: Vec::new(),
+        exclude_paths: Vec::new(),
+        wordlist: None,
+        ports: None,
     };
 
     let stats = scan_one(&deps, &config, target.clone()).await;
@@ -990,4 +1054,170 @@ async fn run_with_identities(
         store,
         _dir: dir,
     }
+}
+
+#[tokio::test]
+async fn openapi_xml_endpoint_drives_xxe_and_verifies_live() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string("<html><body>API host</body></html>"),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/openapi.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(
+                    r#"{"openapi":"3.0.0","paths":{"/api/import":{"post":{"requestBody":{"content":{"application/xml":{}}}}}}}"#,
+                ),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/import"))
+        .and(header("content-type", "application/xml"))
+        .and(body_string_contains("<!ENTITY xxe"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("root:x:0:0:root:/root:/bin/bash"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/import"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+        .with_priority(255)
+        .mount(&server)
+        .await;
+
+    let run = run_on(&server).await;
+    let xxe = run
+        .findings
+        .iter()
+        .find(|f| f.title.contains("XML external entity"))
+        .expect("XXE finding must be detected via OpenAPI XML endpoint");
+
+    let scope = Scope::from_hosts([HOST]);
+    let transport = HttpTransport::with_origin(scope, HOST, &[*server.address()], false)
+        .expect("origin transport");
+    let outcome = crate::usecase::web::verify::evaluate(
+        xxe,
+        &transport,
+        &FixtureResolver,
+        Duration::from_secs(5),
+        1 << 20,
+        None,
+    )
+    .await;
+    assert_eq!(
+        outcome.verdict,
+        crate::usecase::web::verify::Verdict::Verified,
+        "XXE proof must verify live: {}",
+        outcome.reason
+    );
+}
+
+#[tokio::test]
+async fn authenticated_crawl_guards_logout_route() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string(
+                    r#"<html><body><a href="/private">Private</a><a href="/logout">Out</a></body></html>"#,
+                ),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/private"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>private</html>"))
+        .expect(1..)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/logout"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("logged out"))
+        .expect(0)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+        .with_priority(255)
+        .mount(&server)
+        .await;
+
+    let scope = Scope::from_hosts([HOST]);
+    let target = Target::new(HOST, Scheme::Http, Some(server.address().port()));
+    let transport = HttpTransport::with_origin(scope.clone(), HOST, &[*server.address()], false)
+        .expect("origin transport");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(SqliteStore::open(dir.path().join("creed.db")).expect("store"));
+    let engagement = Engagement {
+        id: ENGAGEMENT_ID.to_string(),
+        client: "fixture".to_string(),
+        profile: Profile::Client,
+        scope,
+    };
+    store
+        .ensure_engagement(&engagement)
+        .await
+        .expect("engagement");
+    let secrets = Arc::new(CreedSecrets::new());
+    let deps = ScanDeps {
+        source: Arc::new(StaticSource::new(target.clone())),
+        resolver: Arc::new(FixtureResolver),
+        transport: Arc::new(transport),
+        store,
+        detector: secrets.clone(),
+        verifier: secrets,
+        port_scan: Arc::new(FixedPorts),
+        cloud_transport: Arc::new(HttpTransport::new(Scope::allow_all()).expect("cloud")),
+    };
+    let config = ScanConfig {
+        engagement,
+        concurrency: 1,
+        timeout: Duration::from_secs(5),
+        max_body: 1 << 20,
+        verify_secrets: false,
+        resume: false,
+        checks: false,
+        verbose: false,
+        depth: 2,
+        max_pages: 10,
+        max_time: None,
+        replay_cookies: false,
+        auth_marker: None,
+        auth: AuthContext::from_parts(&[], &["sid=live".to_string()], None).unwrap(),
+        auth_b: AuthContext::empty(),
+        intrusive: false,
+        deep: false,
+        cloud: false,
+        headless: false,
+        seed: Some(1),
+        throttled: Arc::new(crate::infra::web::fetch::pace::ThrottleTracker::default()),
+        only_checks: Vec::new(),
+        exclude_checks: Vec::new(),
+        exclude_paths: Vec::new(),
+        wordlist: None,
+        ports: None,
+    };
+    let stats = scan_one(&deps, &config, target).await;
+    assert_eq!(stats.crawled, 1, "only /private should be crawled");
 }

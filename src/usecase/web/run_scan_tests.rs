@@ -246,6 +246,7 @@ async fn crawl_fixture(
         verbose: false,
         depth,
         max_pages,
+        max_time: None,
         replay_cookies: false,
         auth_marker: None,
         auth: AuthContext::empty(),
@@ -256,6 +257,11 @@ async fn crawl_fixture(
         headless: false,
         seed: None,
         throttled: Arc::new(crate::infra::web::fetch::pace::ThrottleTracker::default()),
+        only_checks: Vec::new(),
+        exclude_checks: Vec::new(),
+        exclude_paths: Vec::new(),
+        wordlist: None,
+        ports: None,
     };
     (deps, config, dir)
 }
@@ -361,6 +367,7 @@ async fn pipeline_deps(
         verbose: false,
         depth: 0,
         max_pages: 10,
+        max_time: None,
         replay_cookies: false,
         auth_marker: None,
         auth: AuthContext::empty(),
@@ -371,6 +378,11 @@ async fn pipeline_deps(
         headless: false,
         seed: None,
         throttled: Arc::new(crate::infra::web::fetch::pace::ThrottleTracker::default()),
+        only_checks: Vec::new(),
+        exclude_checks: Vec::new(),
+        exclude_paths: Vec::new(),
+        wordlist: None,
+        ports: None,
     };
     (deps, config, store, dir)
 }
@@ -499,4 +511,147 @@ fn post_injection_points_require_intrusive_testing() {
     assert_eq!(plain, vec![get.clone()], "POST is opt-in only");
     let intrusive = probeable_points(vec![get.clone(), post.clone()], true);
     assert_eq!(intrusive.len(), 2);
+}
+
+#[tokio::test]
+async fn check_filters_and_authenticated_logout_guard_work() {
+    let (_, mut config, _dir) = crawl_fixture(1, 10).await;
+    config.only_checks = vec!["path".to_string(), "headers".to_string()];
+    config.exclude_checks = vec!["headers".to_string()];
+    assert!(config.check_enabled("path"));
+    assert!(!config.check_enabled("headers"));
+    assert!(!config.check_enabled("sqli"));
+
+    // Unauthenticated scan may visit /logout unless explicitly excluded.
+    assert!(!config.is_excluded_path("https://example.com/logout"));
+    // Authenticated scan automatically guards session-killing logout paths.
+    config.auth = AuthContext::from_parts(&[], &["sid=live".to_string()], None).unwrap();
+    assert!(config.is_excluded_path("https://example.com/logout"));
+    assert!(config.is_excluded_path("https://example.com/sign-out/now"));
+    config.exclude_paths = vec!["/billing/delete".to_string()];
+    assert!(config.is_excluded_path("https://example.com/billing/delete?id=1"));
+    assert!(!config.is_excluded_path("https://example.com/dashboard"));
+}
+
+struct OriginTransport;
+
+#[async_trait]
+impl Transport for OriginTransport {
+    async fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        let origin_header = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("origin"))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("");
+        let response = |status: u16, headers: Vec<(&str, &str)>, body: &str| FetchResponse {
+            status,
+            final_url: request.url.clone(),
+            headers: headers
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+            truncated: false,
+            out_of_scope_redirect: None,
+            elapsed_ms: 1,
+        };
+        if request.url == "https://example.com/" {
+            return Ok(response(
+                200,
+                vec![
+                    ("content-type", "text/html"),
+                    (
+                        "content-security-policy",
+                        "default-src 'self'; connect-src 'self' https://api.example.com https://cdn.other.net",
+                    ),
+                ],
+                r#"<html><body>ok<script src="/app.js"></script></body></html>"#,
+            ));
+        }
+        if request.url == "https://example.com/app.js" {
+            return Ok(response(
+                200,
+                vec![("content-type", "application/javascript")],
+                r#"fetch("https://api.example.com/v1");fetch("https://cdn.other.net/x.js")"#,
+            ));
+        }
+        if request.url.starts_with("https://api.example.com/") {
+            if request.method == crate::domain::web::ports::HttpMethod::Options {
+                return Ok(response(
+                    204,
+                    vec![
+                        ("access-control-allow-origin", "https://example.com"),
+                        ("access-control-allow-methods", "POST, OPTIONS"),
+                    ],
+                    "",
+                ));
+            }
+            if origin_header == "https://creed-cors.invalid" {
+                return Ok(response(
+                    200,
+                    vec![
+                        ("content-type", "application/json"),
+                        ("access-control-allow-origin", origin_header),
+                        ("access-control-allow-credentials", "true"),
+                    ],
+                    r#"{"ok":true}"#,
+                ));
+            }
+            return Ok(response(200, vec![("content-type", "text/plain")], "ok"));
+        }
+        Ok(response(404, Vec::new(), "not found"))
+    }
+}
+
+#[tokio::test]
+async fn discovers_csp_and_js_origins_and_flags_their_cors_misconfig() {
+    use crate::infra::web::source::inventory::StaticSource;
+
+    let target = Target::new(
+        "example.com",
+        crate::domain::web::target::Scheme::Https,
+        None,
+    );
+    let (mut deps, mut config, store, _dir) = pipeline_deps(
+        Arc::new(StaticSource::new(target.clone())),
+        Arc::new(OriginTransport),
+        false,
+        1,
+    )
+    .await;
+    config.checks = true;
+    config.engagement.scope = Scope::from_domain("example.com");
+    deps.resolver = Arc::new(FixedResolver);
+
+    let stats = scan_one(&deps, &config, target).await;
+    assert_eq!(stats.errors, Vec::<String>::new());
+    let findings = store
+        .load_findings(&config.engagement.id)
+        .await
+        .expect("findings");
+
+    let origin_note = findings
+        .iter()
+        .find(|f| f.title == "Client-referenced origin api.example.com")
+        .expect("hidden origin note");
+    assert_eq!(origin_note.detail["check"], "asset-origin");
+    assert_eq!(
+        origin_note.detail["cors_allow_origin"],
+        "https://example.com"
+    );
+    assert_eq!(origin_note.class(), FindingClass::Note);
+
+    let cors = findings
+        .iter()
+        .find(|f| f.title.contains("credentialed cross-origin"))
+        .expect("CORS finding on discovered origin");
+    assert_eq!(cors.hostname, "api.example.com");
+    assert_eq!(cors.severity, Severity::High);
+    assert_eq!(cors.detail["exploit"]["proof"]["kind"], "cors_reflected");
+
+    assert!(
+        !findings.iter().any(|f| f.hostname == "cdn.other.net"),
+        "out-of-scope third-party origins must not be probed or reported"
+    );
 }

@@ -95,6 +95,8 @@ struct CliFlags {
     history: Option<usize>,
     full_history: bool,
     strict_coverage: bool,
+    include_docs: bool,
+    json_out: Option<String>,
     providers: Vec<String>,
     list_queries: bool,
     help: bool,
@@ -107,18 +109,31 @@ fn parse_flags(raw_args: Vec<String>) -> (Vec<String>, CliFlags) {
         history: None,
         full_history: false,
         strict_coverage: false,
+        include_docs: false,
+        json_out: None,
         providers: Vec::new(),
         list_queries: false,
         help: false,
     };
 
-    for arg in raw_args {
+    let mut iter = raw_args.into_iter();
+    while let Some(arg) = iter.next() {
         if arg == "--help" || arg == "-h" {
             flags.help = true;
         } else if arg == "--strict" {
             flags.strict = true;
         } else if arg == "--strict-coverage" {
             flags.strict_coverage = true;
+        } else if arg == "--include-docs" {
+            flags.include_docs = true;
+        } else if arg == "--json" {
+            if let Some(path) = iter.next() {
+                flags.json_out = Some(path);
+            }
+        } else if let Some(val) = arg.strip_prefix("--json=") {
+            if !val.trim().is_empty() {
+                flags.json_out = Some(val.trim().to_string());
+            }
         } else if arg == "--list-queries" {
             flags.list_queries = true;
         } else if let Some(val) = arg.strip_prefix("--provider=") {
@@ -274,6 +289,16 @@ fn print_help() {
         "  {:<40} {}",
         "--list-queries".bright_white(),
         "Print the provider/query matrix and exit"
+    );
+    println!(
+        "  {:<40} {}",
+        "--include-docs".bright_white(),
+        "Also scan docs/, examples/, tests/, and .md files"
+    );
+    println!(
+        "  {:<40} {}",
+        "--json <file>".bright_white(),
+        "Write structured JSON summary with masked findings"
     );
     println!(
         "  {:<40} {}",
@@ -451,7 +476,7 @@ async fn main() -> ExitCode {
     );
 
     let repo = Arc::new(GithubApi::new(github_tokens));
-    let usecase = ScanUseCase::new(repo);
+    let usecase = ScanUseCase::new(repo).with_include_docs(flags.include_docs);
     let mut total = ScanStats::default();
 
     match mode.as_str() {
@@ -587,7 +612,7 @@ async fn main() -> ExitCode {
             total.merge(&stats);
         }
         "repo" => {
-            if args.len() < 3 || !args[2].contains('/') {
+            if args.len() < 3 {
                 println!(
                     "{}",
                     "[!] Repository must be in 'owner/repo' format."
@@ -597,7 +622,18 @@ async fn main() -> ExitCode {
                 print_usage();
                 return ExitCode::from(2);
             }
-            let repo_name = args[2].trim().trim_matches('/');
+            let normalized = usecase::scan_usecase::normalize_repo_name(&args[2]);
+            if !normalized.contains('/') {
+                println!(
+                    "{}",
+                    "[!] Repository must be in 'owner/repo' format."
+                        .red()
+                        .bold()
+                );
+                print_usage();
+                return ExitCode::from(2);
+            }
+            let repo_name = normalized.as_str();
             let stats = if flags.full_history {
                 println!(
                     "\n{}",
@@ -666,7 +702,8 @@ async fn main() -> ExitCode {
                     .lines()
                     .map(str::trim)
                     .filter(|l| !l.is_empty() && !l.starts_with('#') && l.contains('/'))
-                    .map(|l| l.trim_matches('/').to_string())
+                    .map(usecase::scan_usecase::normalize_repo_name)
+                    .filter(|l| l.contains('/'))
                     .collect(),
             );
 
@@ -727,6 +764,24 @@ async fn main() -> ExitCode {
     }
 
     usecase.print_valid_summary().await;
+
+    if let Some(json_path) = &flags.json_out {
+        match usecase
+            .write_json_report(std::path::Path::new(json_path), &total)
+            .await
+        {
+            Ok(()) => println!("{} {}", "[*] json report:".bright_black(), json_path),
+            Err(e) => {
+                eprintln!(
+                    "{} Failed to write JSON report {}: {}",
+                    "[!]".red().bold(),
+                    json_path,
+                    e
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     if total.coverage_violations > 0 {
         eprintln!(

@@ -121,9 +121,5 @@ impl ExposureCheck for SsrfCheck {
 }
 
 fn method_label(method: crate::domain::web::ports::HttpMethod) -> &'static str {
-    match method {
-        crate::domain::web::ports::HttpMethod::Post => "POST",
-        crate::domain::web::ports::HttpMethod::Trace => "TRACE",
-        crate::domain::web::ports::HttpMethod::Get => "GET",
-    }
+    method.as_str()
 }

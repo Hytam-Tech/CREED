@@ -127,12 +127,7 @@ pub fn analyze(
 /// public suffixes (co.uk, com.br); swap in a public suffix list when a client
 /// actually operates such a domain.
 pub fn organizational_domain(host: &str) -> String {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() <= 2 {
-        return host;
-    }
-    labels[labels.len() - 2..].join(".")
+    crate::domain::web::hunt::registrable_domain(host)
 }
 
 fn finding(
@@ -228,6 +223,9 @@ mod tests {
             "example.com"
         );
         assert_eq!(organizational_domain("example.com."), "example.com");
+        assert_eq!(organizational_domain("pajak.go.id"), "pajak.go.id");
+        assert_eq!(organizational_domain("www.pajak.go.id"), "pajak.go.id");
+        assert_eq!(organizational_domain("api.pajak.go.id"), "pajak.go.id");
     }
 
     #[test]

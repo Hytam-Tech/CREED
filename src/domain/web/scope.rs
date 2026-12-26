@@ -49,7 +49,6 @@ impl Scope {
         }
     }
 
-    #[cfg(test)]
     pub fn with_deny(mut self, deny: impl IntoIterator<Item = ScopeRule>) -> Self {
         self.deny.extend(deny);
         self

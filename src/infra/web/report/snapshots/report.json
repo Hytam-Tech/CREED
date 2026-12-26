@@ -40,6 +40,14 @@
     }
   ],
   "generated_at": "SNAPSHOT",
+  "host_coverage": [
+    {
+      "coverage": "unknown",
+      "findings": 1,
+      "host": "www.example.com",
+      "in_scope": true
+    }
+  ],
   "hosts": [
     {
       "cname": null,
@@ -61,6 +69,13 @@
       "url": "https://www.example.com/app.js"
     }
   ],
+  "report_quality": {
+    "duplicate_fingerprints": 0,
+    "notes_without_reason": 0,
+    "orphan_instances": 0,
+    "records_without_last_seen": 0,
+    "records_without_rationale": 0
+  },
   "summary": {
     "critical": 0,
     "findings": 1,
@@ -72,7 +87,8 @@
     "medium": 0,
     "notes": 0
   },
+  "summary_basis": "engagement_history",
   "surface_notes": [],
   "target_statuses": [],
-  "tool_version": "0.1.2"
+  "tool_version": "0.1.3"
 }

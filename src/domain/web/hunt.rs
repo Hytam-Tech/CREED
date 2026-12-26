@@ -28,7 +28,8 @@ const TWO_LABEL_SUFFIXES: &[&str] = &[
     "net.au", "org.au", "edu.au", "gov.au", "co.nz", "net.nz", "org.nz", "co.jp", "ne.jp", "or.jp",
     "co.kr", "or.kr", "com.br", "net.br", "org.br", "com.cn", "net.cn", "org.cn", "com.tw",
     "org.tw", "com.sg", "com.mx", "com.ar", "com.tr", "com.ru", "co.in", "net.in", "org.in",
-    "co.za", "com.ua", "co.id", "co.th", "com.ph", "com.vn", "co.il", "com.hk",
+    "co.za", "com.ua", "co.id", "co.th", "com.ph", "com.vn", "co.il", "com.hk", "go.id", "ac.id",
+    "or.id", "web.id", "my.id", "biz.id", "sch.id", "mil.id", "net.id", "desa.id",
 ];
 
 pub fn normalize_host(input: &str) -> Option<String> {

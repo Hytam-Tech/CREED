@@ -22,7 +22,7 @@ use crate::domain::web::target::{Host, Scheme, Target, UrlRecord};
 use crate::domain::web::validation::{ValidationMethod, ValidationOutcome, ValidationResult};
 use crate::usecase::web::checks::{
     AdminExposeCheck, AuthDiffCheck, CookieCheck, CookieSignatureCheck, DebugExposeCheck,
-    HeaderCheck, JwtAlgNoneCheck, OpenRedirectCheck, PathCheck, ReflectedXssCheck,
+    HeaderCheck, JwtAlgNoneCheck, LfiCheck, OpenRedirectCheck, PathCheck, ReflectedXssCheck,
     SqlInjectionCheck, SsrfCheck, SstiCheck, XxeCheck, calibrate, finding_from_check,
 };
 
@@ -52,6 +52,9 @@ pub struct ScanConfig {
     pub verbose: bool,
     pub depth: usize,
     pub max_pages: usize,
+    /// Wall-clock cap for one host's crawl. When it expires the run stops
+    /// crawling and still writes a partial report instead of hanging.
+    pub max_time: Option<Duration>,
     pub replay_cookies: bool,
     pub auth_marker: Option<String>,
     /// Client auth headers attached to in-scope requests (never through Tor).
@@ -63,6 +66,56 @@ pub struct ScanConfig {
     pub headless: bool,
     pub seed: Option<u64>,
     pub throttled: Arc<crate::infra::web::fetch::pace::ThrottleTracker>,
+    pub only_checks: Vec<String>,
+    pub exclude_checks: Vec<String>,
+    pub exclude_paths: Vec<String>,
+    pub wordlist: Option<Vec<String>>,
+    pub ports: Option<Vec<u16>>,
+}
+
+impl ScanConfig {
+    pub fn check_enabled(&self, name: &str) -> bool {
+        let needle = name.to_ascii_lowercase();
+        if self
+            .exclude_checks
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(&needle))
+        {
+            return false;
+        }
+        if self.only_checks.is_empty() {
+            return true;
+        }
+        self.only_checks
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(&needle))
+    }
+
+    /// True when a crawl URL matches an operator `--exclude-path` prefix, or
+    /// hits a session-destroying logout route while scanning authenticated.
+    pub fn is_excluded_path(&self, url: &str) -> bool {
+        let path = url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/').map(|idx| &rest[idx..]))
+            .unwrap_or("/")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("/")
+            .to_ascii_lowercase();
+        if !self.auth.is_empty() {
+            const LOGOUT_PATHS: &[&str] = &["/logout", "/signout", "/sign-out", "/log-out"];
+            if LOGOUT_PATHS
+                .iter()
+                .any(|guard| path == *guard || path.starts_with(&format!("{guard}/")))
+            {
+                return true;
+            }
+        }
+        self.exclude_paths.iter().any(|prefix| {
+            let norm = prefix.trim().to_ascii_lowercase();
+            !norm.is_empty() && path.starts_with(&norm)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -601,6 +654,259 @@ async fn probe_api_endpoints(
     }
 }
 
+const MAX_DISCOVERED_ORIGINS: usize = 8;
+const INVALID_ORIGIN: &str = "https://creed-cors.invalid";
+
+fn origin_host(origin: &str) -> Option<String> {
+    let (_, rest) = origin.split_once("://")?;
+    let host = rest.split('/').next().unwrap_or(rest);
+    let host = host.split(':').next().unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn url_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split('/').next().unwrap_or(rest);
+    Some(format!("{scheme}://{host}"))
+}
+
+/// Probe origins advertised by CSP `connect-src` or embedded in client
+/// JavaScript. Only same-registrable-domain, in-scope hosts are touched, and
+/// only with read-only GET/OPTIONS requests; a hidden API origin is recorded as
+/// a surface note, and a wildcard/reflected CORS policy becomes a finding.
+async fn probe_discovered_origins(
+    deps: &ScanDeps,
+    config: &ScanConfig,
+    page_url: &str,
+    base_ip: Option<&str>,
+    candidates: &[(String, &'static str)],
+    stats: &mut ScanStats,
+) {
+    let Some(base_origin) = url_origin(page_url) else {
+        return;
+    };
+    let Some(root_host) = origin_host(&base_origin) else {
+        return;
+    };
+    let root_domain = crate::domain::web::hunt::registrable_domain(&root_host);
+    let mut selected: Vec<(String, Vec<&'static str>)> = Vec::new();
+    for (origin, source) in candidates {
+        let Some(host) = origin_host(origin) else {
+            continue;
+        };
+        if host == root_host
+            || !config.engagement.scope.permits(&host)
+            || !(host == root_domain || host.ends_with(&format!(".{root_domain}")))
+        {
+            continue;
+        }
+        if let Some(entry) = selected.iter_mut().find(|(seen, _)| seen == origin) {
+            if !entry.1.contains(source) {
+                entry.1.push(source);
+            }
+            continue;
+        }
+        if selected.len() >= MAX_DISCOVERED_ORIGINS {
+            break;
+        }
+        selected.push((origin.clone(), vec![source]));
+    }
+
+    for (origin, sources) in selected {
+        let Some(host) = origin_host(&origin) else {
+            continue;
+        };
+        let Ok(resolved) = deps.resolver.resolve(&host).await else {
+            continue;
+        };
+        let scheme = if origin.starts_with("http://") {
+            Scheme::Http
+        } else {
+            Scheme::Https
+        };
+        let host_record = Host {
+            hostname: host.clone(),
+            ip: resolved.ip.clone(),
+            cname: resolved.cname.clone(),
+            waf: None,
+            scheme,
+        };
+        if let Err(error) = deps
+            .store
+            .save_host(&config.engagement.id, &host_record)
+            .await
+        {
+            stats.record_error(format!("store origin host {}: {}", host, error));
+        }
+        let url = format!("{origin}/");
+        let plain = deps
+            .transport
+            .fetch(&FetchRequest {
+                method: crate::domain::web::ports::HttpMethod::Get,
+                body: None,
+                url: url.clone(),
+                timeout: config.timeout,
+                max_body: config.max_body,
+                headers: Vec::new(),
+            })
+            .await
+            .ok();
+        let bad_get = deps
+            .transport
+            .fetch(&FetchRequest {
+                method: crate::domain::web::ports::HttpMethod::Get,
+                body: None,
+                url: url.clone(),
+                timeout: config.timeout,
+                max_body: config.max_body,
+                headers: vec![("Origin".to_string(), INVALID_ORIGIN.to_string())],
+            })
+            .await
+            .ok();
+        let preflight = deps
+            .transport
+            .fetch(&FetchRequest {
+                method: crate::domain::web::ports::HttpMethod::Options,
+                body: None,
+                url: url.clone(),
+                timeout: config.timeout,
+                max_body: config.max_body,
+                headers: vec![
+                    ("Origin".to_string(), base_origin.clone()),
+                    (
+                        "Access-Control-Request-Method".to_string(),
+                        "POST".to_string(),
+                    ),
+                    (
+                        "Access-Control-Request-Headers".to_string(),
+                        "content-type".to_string(),
+                    ),
+                ],
+            })
+            .await
+            .ok();
+
+        let allow_origin = preflight
+            .as_ref()
+            .and_then(|response| header_value(&response.headers, "access-control-allow-origin"));
+        let allow_methods = preflight
+            .as_ref()
+            .and_then(|response| header_value(&response.headers, "access-control-allow-methods"));
+        let server = plain
+            .as_ref()
+            .and_then(|response| header_value(&response.headers, "server"));
+        let status = plain.as_ref().map(|response| response.status);
+        let divergent = base_ip.is_some_and(|base| resolved.ip.as_deref() != Some(base));
+
+        let now = now_iso();
+        let note = Finding {
+            engagement_id: config.engagement.id.clone(),
+            hostname: host.clone(),
+            url: url.clone(),
+            kind: FindingKind::Exposure,
+            severity: Severity::Info,
+            confidence: Confidence::Confirmed,
+            fingerprint: fingerprint(&["asset-origin", &host, &origin]),
+            title: format!("Client-referenced origin {}", host),
+            detail: serde_json::json!({
+                "check": "asset-origin",
+                "url": url,
+                "page": page_url,
+                "sources": sources,
+                "status": status,
+                "server": server,
+                "base_ip": base_ip,
+                "resolved_ip": resolved.ip,
+                "ip_divergence": divergent,
+                "cors_allow_origin": allow_origin,
+                "cors_allow_methods": allow_methods,
+                "class": "note",
+                "note_reason": "Origin referenced by client CSP or JavaScript and probed read-only",
+            }),
+            validation: Some(ValidationResult::confirmed(
+                ValidationMethod::Structural,
+                "origin advertised in client CSP or JavaScript; live probe recorded",
+            )),
+            first_seen: now.clone(),
+            last_seen: now,
+        };
+        match deps.store.save_finding(&note).await {
+            Ok(()) => stats.count_saved(&note),
+            Err(error) => stats.record_error(format!(
+                "store asset-origin {}: {}",
+                note.fingerprint, error
+            )),
+        }
+
+        let Some(response) = bad_get else {
+            continue;
+        };
+        let Some(allow_origin) = header_value(&response.headers, "access-control-allow-origin")
+        else {
+            continue;
+        };
+        let credentials = header_value(&response.headers, "access-control-allow-credentials")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+        let (severity, title) =
+            if credentials && (allow_origin == "*" || allow_origin == INVALID_ORIGIN) {
+                (
+                    Severity::High,
+                    format!("CORS allows credentialed cross-origin reads on {host}"),
+                )
+            } else if allow_origin == INVALID_ORIGIN {
+                (
+                    Severity::Medium,
+                    format!("CORS reflects arbitrary origins on {host}"),
+                )
+            } else {
+                continue;
+            };
+        let now = now_iso();
+        let finding = Finding {
+            engagement_id: config.engagement.id.clone(),
+            hostname: host.clone(),
+            url: url.clone(),
+            kind: FindingKind::Misconfig,
+            severity,
+            confidence: Confidence::Confirmed,
+            fingerprint: fingerprint(&["cors-origin", &host, &url]),
+            title,
+            detail: serde_json::json!({
+                "check": "cors",
+                "allow_origin": allow_origin,
+                "allow_credentials": credentials,
+                "method": "GET",
+                "exploit": {
+                    "impact": if credentials {
+                        "Any website can read authenticated responses from this API; a victim visiting an attacker page leaks their session data"
+                    } else {
+                        "Any website can read this API response cross-origin; useful for enumeration and data scraping"
+                    },
+                    "proof": {"kind": "cors_reflected"},
+                    "curl": format!("curl -s -D- -H 'Origin: {INVALID_ORIGIN}' '{url}'"),
+                    "steps": [
+                        "Host a page on an origin the policy reflects",
+                        "Fetch this API with credentials and read the response",
+                    ]
+                },
+            }),
+            validation: Some(ValidationResult::confirmed(
+                ValidationMethod::Structural,
+                "probe origin reflected in CORS response",
+            )),
+            first_seen: now.clone(),
+            last_seen: now,
+        };
+        match deps.store.save_finding(&finding).await {
+            Ok(()) => stats.count_saved(&finding),
+            Err(error) => stats.record_error(format!(
+                "store cors-origin {}: {}",
+                finding.fingerprint, error
+            )),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_secret_finding(
     engagement_id: &str,
@@ -704,17 +1010,52 @@ fn looks_parked(text: &str) -> bool {
     PARKING_MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
-/// True when a random subdomain resolves to the same address as `host`, which is
-/// the signature of a wildcard DNS record.
-async fn is_wildcard(resolver: &dyn Resolver, host: &str, ip: Option<&str>) -> bool {
-    let Some(ip) = ip else {
-        return false;
-    };
+/// Returns a random probe hostname when wildcard DNS resolves to the same IP
+/// as `host`. Caller verifies over HTTP whether the random host serves the
+/// same page (true wildcard) vs a distinct response (virtual-hosted PaaS/CDN).
+async fn wildcard_probe_host(
+    resolver: &dyn Resolver,
+    host: &str,
+    ip: Option<&str>,
+) -> Option<String> {
+    let ip = ip?;
     let probe = format!("{:08x}.{}", rand::random::<u32>(), host);
     match resolver.resolve(&probe).await {
-        Ok(resolved) => resolved.ip.as_deref() == Some(ip),
-        Err(_) => false,
+        Ok(resolved) if resolved.ip.as_deref() == Some(ip) => Some(probe),
+        _ => None,
     }
+}
+
+/// Confirms a DNS wildcard over HTTP: only a true wildcard when the random
+/// sibling serves the same status and similar body size as the target root.
+/// Virtual-hosted SaaS/CDN targets route by `Host` header and answer
+/// differently for an unknown sibling, so they are NOT skipped.
+async fn confirms_wildcard_http(
+    transport: &dyn Transport,
+    scheme: Scheme,
+    port: u16,
+    probe_host: &str,
+    root: &crate::domain::web::ports::FetchResponse,
+    timeout: Duration,
+    max_body: usize,
+) -> bool {
+    let probe_url = Target::new(probe_host, scheme, Some(port)).root_url();
+    let request = FetchRequest {
+        method: crate::domain::web::ports::HttpMethod::Get,
+        body: None,
+        url: probe_url,
+        timeout,
+        max_body,
+        headers: Vec::new(),
+    };
+    let Ok(other) = transport.fetch(&request).await else {
+        return false;
+    };
+    if other.status != root.status {
+        return false;
+    }
+    let tolerance = (root.body.len() / 20).max(64);
+    other.body.len().abs_diff(root.body.len()) <= tolerance
 }
 
 async fn record_status(

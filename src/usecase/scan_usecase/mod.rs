@@ -27,7 +27,7 @@ const CACHE_HEADER: &str = "creed-cache-v2";
 const FULL_HISTORY_CHUNK_BYTES: usize = 1024 * 1024;
 const FULL_HISTORY_OVERLAP_BYTES: usize = 128 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ValidFinding {
     pub cred_type: String,
     pub value: String,
@@ -36,7 +36,7 @@ pub struct ValidFinding {
     pub detail: String,
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, serde::Serialize)]
 pub struct ScanStats {
     pub files_scanned: usize,
     pub commits_scanned: usize,
@@ -143,6 +143,7 @@ pub struct ScanUseCase {
     output_lock: Mutex<()>,
     verify_gate: Semaphore,
     fetch_concurrency: usize,
+    include_docs: bool,
 }
 
 impl ScanUseCase {
@@ -160,7 +161,13 @@ impl ScanUseCase {
             output_lock: Mutex::new(()),
             verify_gate: Semaphore::new(VERIFY_CONCURRENCY),
             fetch_concurrency,
+            include_docs: false,
         }
+    }
+
+    pub fn with_include_docs(mut self, include_docs: bool) -> Self {
+        self.include_docs = include_docs;
+        self
     }
 }
 
@@ -287,7 +294,12 @@ fn print_error_breakdown(label: &str, reasons: &HashMap<String, usize>) {
     );
 }
 
+#[cfg(test)]
 fn filter_diff_by_path(diff: &str) -> Vec<(String, String)> {
+    filter_diff_by_path_with(diff, false)
+}
+
+fn filter_diff_by_path_with(diff: &str, include_docs: bool) -> Vec<(String, String)> {
     let mut sections: Vec<(String, String)> = Vec::new();
     let mut current_path: Option<String> = None;
     let mut current_skip = false;
@@ -311,7 +323,8 @@ fn filter_diff_by_path(diff: &str) -> Vec<(String, String)> {
                 .unwrap_or("")
                 .to_string();
 
-            current_skip = file_path.is_empty() || should_skip_path(Path::new(&file_path));
+            current_skip =
+                file_path.is_empty() || should_skip_path_with(Path::new(&file_path), include_docs);
             current_path = Some(file_path);
             continue;
         }
@@ -324,8 +337,12 @@ fn filter_diff_by_path(diff: &str) -> Vec<(String, String)> {
             continue;
         }
 
-        if let Some(added_or_removed) = line.strip_prefix('+').or_else(|| line.strip_prefix('-')) {
-            current_lines.push_str(added_or_removed);
+        if let Some(content) = line
+            .strip_prefix('+')
+            .or_else(|| line.strip_prefix('-'))
+            .or_else(|| line.strip_prefix(' '))
+        {
+            current_lines.push_str(content);
             current_lines.push('\n');
         }
     }
@@ -338,6 +355,37 @@ fn filter_diff_by_path(diff: &str) -> Vec<(String, String)> {
     }
 
     sections
+}
+
+pub fn normalize_repo_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let stripped = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("git@github.com:"))
+        .unwrap_or(trimmed);
+    stripped
+        .strip_suffix(".git")
+        .unwrap_or(stripped)
+        .trim_matches('/')
+        .to_string()
+}
+
+fn is_valid_repo_name(repo_full_name: &str) -> bool {
+    let mut parts = repo_full_name.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && !part.starts_with('.')
+            && !part.contains("..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    valid_part(owner) && valid_part(repo)
 }
 
 fn render_finding_header(
@@ -540,14 +588,19 @@ fn is_high_signal_file(path: &Path) -> bool {
     )
 }
 
+#[cfg(test)]
 fn should_skip_path(path: &Path) -> bool {
+    should_skip_path_with(path, false)
+}
+
+fn should_skip_path_with(path: &Path, include_docs: bool) -> bool {
     let lower = format!("/{}", path.to_string_lossy().to_lowercase());
     let filename = path
         .file_name()
         .map(|f| f.to_string_lossy().to_lowercase())
         .unwrap_or_default();
 
-    const SKIP_DIRS: &[&str] = &[
+    const ALWAYS_SKIP_DIRS: &[&str] = &[
         "/.git/",
         "\\.git\\",
         "/node_modules/",
@@ -556,6 +609,12 @@ fn should_skip_path(path: &Path) -> bool {
         "/build/",
         "/.next/",
         "/__pycache__/",
+    ];
+    if ALWAYS_SKIP_DIRS.iter().any(|d| lower.contains(d)) {
+        return true;
+    }
+
+    const DOC_AND_TEST_DIRS: &[&str] = &[
         "/tests/",
         "/test/",
         "/__tests__/",
@@ -567,19 +626,28 @@ fn should_skip_path(path: &Path) -> bool {
         "/example/",
         "/docs/",
     ];
-    if SKIP_DIRS.iter().any(|d| lower.contains(d)) {
+    if !include_docs && DOC_AND_TEST_DIRS.iter().any(|d| lower.contains(d)) {
         return true;
     }
 
-    if filename.starts_with("test_")
-        || filename.ends_with("_test.rs")
-        || filename.ends_with("_test.go")
-        || filename.ends_with("_test.py")
-        || filename.ends_with(".test.js")
-        || filename.ends_with(".test.ts")
-        || filename.ends_with(".test.tsx")
-        || filename.ends_with(".spec.js")
-        || filename.ends_with(".spec.ts")
+    if !include_docs
+        && (filename.starts_with("test_")
+            || filename.ends_with("_test.rs")
+            || filename.ends_with("_tests.rs")
+            || filename.ends_with("_test.go")
+            || filename.ends_with("_tests.go")
+            || filename.ends_with("_test.py")
+            || filename.ends_with("_tests.py")
+            || filename.ends_with(".test.js")
+            || filename.ends_with(".tests.js")
+            || filename.ends_with(".test.ts")
+            || filename.ends_with(".tests.ts")
+            || filename.ends_with(".test.tsx")
+            || filename.ends_with(".tests.tsx")
+            || filename.ends_with(".spec.js")
+            || filename.ends_with(".spec.ts")
+            || filename.ends_with(".spec.tsx")
+            || filename.ends_with("_spec.rb"))
     {
         return true;
     }
@@ -600,9 +668,10 @@ fn should_skip_path(path: &Path) -> bool {
         "wp-config-sample.php",
     ];
     if SKIP_FILENAMES.contains(&filename.as_str())
-        || filename.ends_with(".example")
-        || filename.ends_with(".sample")
-        || filename.ends_with(".template")
+        || (!include_docs
+            && (filename.ends_with(".example")
+                || filename.ends_with(".sample")
+                || filename.ends_with(".template")))
     {
         return true;
     }
@@ -611,9 +680,12 @@ fn should_skip_path(path: &Path) -> bool {
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".woff", ".woff2",
         ".ttf", ".eot", ".otf", ".mp4", ".mp3", ".wav", ".pdf", ".zip", ".tar", ".gz", ".7z",
         ".exe", ".dll", ".so", ".dylib", ".wasm", ".pyc", ".class", ".jar", ".min.js", ".min.css",
-        ".map", ".css", ".md",
+        ".map", ".css",
     ];
-    SKIP_EXTS.iter().any(|ext| filename.ends_with(ext))
+    if SKIP_EXTS.iter().any(|ext| filename.ends_with(ext)) {
+        return true;
+    }
+    !include_docs && filename.ends_with(".md")
 }
 
 fn mask_for_log(value: &str) -> String {
@@ -624,6 +696,17 @@ fn mask_for_log(value: &str) -> String {
     let head: String = chars[..8].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("{}...{} (len={})", head, tail, chars.len())
+}
+
+#[cfg(unix)]
+fn restrict_loot_permissions(path: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_loot_permissions(_path: &str) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn append_loot(
@@ -639,6 +722,7 @@ fn append_loot(
         .create(true)
         .append(true)
         .open(&filepath)?;
+    let _ = restrict_loot_permissions(&filepath);
     writeln!(
         raw_file,
         "Status: {}\nValue : {}\nSource: {}\nURL   : {}\n-------------------------",
@@ -656,6 +740,7 @@ fn append_valid_cred(
         .create(true)
         .append(true)
         .open("valid_creds.txt")?;
+    let _ = restrict_loot_permissions("valid_creds.txt");
     writeln!(
         valid_file,
         "[{}] {} - {} ({})",

@@ -1,6 +1,3 @@
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS engagements (
   id TEXT PRIMARY KEY,
   client TEXT NOT NULL,
@@ -92,6 +89,15 @@ CREATE TABLE IF NOT EXISTS finding_instances (
   UNIQUE(finding_id, url)
 );
 
+CREATE TABLE IF NOT EXISTS finding_runs (
+  finding_id INTEGER NOT NULL,
+  run_id INTEGER NOT NULL,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  PRIMARY KEY (finding_id, run_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_findings_engagement ON findings(engagement_id);
 CREATE INDEX IF NOT EXISTS idx_urls_host ON urls(host_id);
 CREATE INDEX IF NOT EXISTS idx_hosts_engagement ON hosts(engagement_id);
+CREATE INDEX IF NOT EXISTS idx_finding_runs_run ON finding_runs(run_id);

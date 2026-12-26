@@ -53,6 +53,9 @@ pub fn help_text(scope: HelpScope) -> String {
         out.push_str(
             "  --max-pages <n>      pages fetched beyond the root per target (default 500)\n",
         );
+        out.push_str(
+            "  --max-time <secs>    per-host crawl time cap; partial report on expiry (default 300, 0 off)\n",
+        );
         out.push_str("  --replay-cookies     replay a verified session cookie to prove access\n");
         out.push_str("  --auth-marker <str>  authenticated-access marker required by replay\n");
         out.push_str(
@@ -83,6 +86,14 @@ pub fn help_text(scope: HelpScope) -> String {
         out.push_str("  --resume             skip targets already completed\n");
         out.push_str("  --seed <n>           fixed calibration seed for a reproducible run\n");
         out.push_str("  --delay <ms>         pause between requests to avoid edge rate limits\n");
+        out.push_str("  --proxy <url>        route requests through HTTP/SOCKS5 proxy\n");
+        out.push_str("  --config <file>      load defaults from a TOML config file\n");
+        out.push_str("  --checks <a,b>       run only named checks (path,headers,cookies,admin,debug,xss,sqli,ssrf,ssti,xxe,lfi,...)\n");
+        out.push_str("  --exclude-checks <a,b> skip named checks\n");
+        out.push_str("  --exclude-host <h>   deny host/subdomain from scope (repeatable)\n");
+        out.push_str("  --exclude-path <p>   skip crawl paths with prefix (repeatable; /logout auto-guarded with auth)\n");
+        out.push_str("  --wordlist <file>    custom path list for --deep\n");
+        out.push_str("  --ports <p1,p2>      custom TCP ports for --deep\n");
         out.push_str("  --verbose            per-target progress\n\n");
     }
 
@@ -136,6 +147,7 @@ pub fn help_text(scope: HelpScope) -> String {
         out.push_str("  --cookie-b <n=v>     second identity cookie, repeatable\n");
         out.push_str("  --bearer <token>     Authorization: Bearer header\n");
         out.push_str("  --header <Name: V>   extra request header, repeatable\n");
+        out.push_str("  --proxy <url>        route verify requests through HTTP/SOCKS5 proxy\n");
         out.push_str(
             "  --impersonate        TLS/HTTP2 fingerprint via curl-impersonate (Chrome)\n\n",
         );

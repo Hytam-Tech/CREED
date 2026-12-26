@@ -22,6 +22,35 @@ impl ExposureCheck for CookieCheck {
                 continue;
             };
             let cookie_name = cookie.name.clone();
+            let raw_value = value
+                .split(';')
+                .next()
+                .and_then(|pair| pair.split_once('='))
+                .map(|(_, value)| value.trim())
+                .unwrap_or("");
+
+            for ip in crate::domain::web::cookie_intel::internal_ips(&cookie_name, raw_value) {
+                let title = format!("Cookie '{}' discloses internal IP {}", cookie_name, ip);
+                if !seen.insert(title.clone()) {
+                    continue;
+                }
+                findings.push(CheckFinding {
+                    kind: FindingKind::Exposure,
+                    severity: Severity::Low,
+                    confidence: Confidence::Confirmed,
+                    title,
+                    url: base.clone(),
+                    detail: serde_json::json!({
+                        "check": "cookie-topology",
+                        "cookie": cookie_name,
+                        "internal_ip": ip,
+                    }),
+                    validation: Some(ValidationResult::confirmed(
+                        ValidationMethod::Structural,
+                        "private IPv4 address embedded in cookie value",
+                    )),
+                });
+            }
 
             let mut push = |severity: Severity,
                             title: String,
@@ -57,18 +86,6 @@ impl ExposureCheck for CookieCheck {
                         )),
                     ),
                     None => finding,
-                };
-                // A bare missing Secure/HttpOnly/SameSite flag is program-excluded
-                // hygiene unless it is the SameSite=None-without-Secure or a
-                // __Host-/__Secure- prefix violation, which change cookie scope.
-                let routine = matches!(
-                    finding.detail.get("flag").and_then(|v| v.as_str()),
-                    Some("secure" | "httponly" | "samesite")
-                );
-                let finding = if routine {
-                    finding.out_of_scope("Cookie flag hygiene")
-                } else {
-                    finding
                 };
                 findings.push(finding);
             };

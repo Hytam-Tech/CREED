@@ -477,7 +477,7 @@ The report then splits into three sections:
 
 - **Findings** — real issues. These are counted in the severity totals, and these are what `web verify` re-checks and `web diff` tracks.
 - **Surface Notes** — things the scan noticed that are not worth acting on by themselves, like an edge/CDN port or a framework-only source map. They are kept for context and never counted as issues.
-- **Excluded by Program Policy** — things observed that the program's own rules exclude from bounties (a missing security header, TLS config, DMARC/SPF, routine cookie flags, a technology fingerprint). Each carries the reason it was set aside. Submit nothing from this list.
+- **Excluded by Program Policy** — things observed that the program's own rules exclude from bounties (a missing security header, TLS config, DMARC/SPF, a technology fingerprint). Each carries the reason it was set aside. Submit nothing from this list.
 
 Each finding lists its severity, how sure Creed is, the URL, a one-line impact, the command that reproduces it, and the steps a person would take.
 
@@ -511,6 +511,8 @@ The rules Creed holds itself to:
 | `--max-body <bytes>` | Largest response to keep in memory. |
 | `--depth <n>` | How far to follow links (default 3, `0` off). |
 | `--max-pages <n>` | Page limit per host (default 500). |
+| `--max-time <secs>` | Wall-clock cap per host; on expiry the scan stops and still writes a partial report (default 300, `0` off). |
+| `--passive-discover` | Seed a single-target scan with passive subdomain feeds (crt.sh, OTX, RapidDNS, HackerTarget, UrlScan). |
 | `--seed <n>` | Use the same probe paths on every run. |
 | `--delay <ms>` | Pause between requests, to stay under a rate limit (0–60000). |
 | `--resume` | Skip hosts that already finished. |
@@ -628,13 +630,14 @@ Secret values are always masked in the terminal and in the report.
 
 ## What it checks for
 
-Every check below comes with a proof that `verify` re-runs later. Findings that fall under your program's own exclusions (missing header, TLS config, DMARC, routine cookie flags, technology fingerprint) are moved into a separate "Excluded by Program Policy" section and never counted as issues.
+Every check below comes with a proof that `verify` re-runs later. Findings that fall under your program's own exclusions (missing header, TLS config, DMARC, technology fingerprint) are moved into a separate "Excluded by Program Policy" section and never counted as issues.
 
 **On every scan:**
 
 - **TLS certificate** — an expired, wrong-host, or untrusted certificate. The host is marked `blocked` with the reason named, never a vague `error`.
 - **Subdomain takeover** — the host still points (by CNAME) at a third-party provider that no longer serves it, and the page carries that provider's "not found" message. Sixteen providers are recognised (Vercel, GitHub Pages, S3, Netlify, Fastly, Azure, Pantheon, Shopify, Zendesk, Tumblr, and more). That name is an unclaimed resource someone else can claim.
-- **Security headers and cookies** — missing Content-Security-Policy, HSTS, and clickjacking protection; cookies without `Secure`, `HttpOnly`, or `SameSite`; and CORS that trusts any origin or allows credentials.
+- **Security headers and cookies** — weak HSTS (`max-age` below 15552000, missing `includeSubDomains` or `preload`), CSP that allows inline scripts, `unsafe-eval`, wildcard origins, or leaves `object-src`/`base-uri` open, and CORS that trusts any origin or allows credentials. Missing `Cross-Origin-*-Policy`, `Permissions-Policy` wildcards, legacy `X-XSS-Protection`, and a missing `security.txt` are reported too. Cookies without `Secure`, `HttpOnly`, or `SameSite` are findings, and a cookie value that leaks an internal IP (F5 `BIGipServer` hex encoding or a dotted private address) is flagged.
+- **Edge and framework fingerprint** — F5 BIG-IP (`TS*` / `BIGipServer` cookies, reject pages) and Next.js deployment metadata (`x-nextjs-*` headers, `dpl=` build id), plus an HTTP:80 vs HTTPS fingerprint comparison and asset-divergence notes when a client-referenced origin resolves to a different IP.
 - **Exposed paths** — admin and login panels, `.git`, backups, config files. A panel is reported only when its real login page is served, not on a bare `200`.
 - **Admin panels** — a panel that redirects to a real login gate (SSO, `/login`) is gating, not exposing, and is not reported.
 - **Debug error pages and developer endpoints** — an app left in debug mode answers a request for a route that does not exist with a full stack trace: absolute server paths, framework and PHP versions, the SQL it ran, and the values it bound. Creed sends one harmless request to a made-up API route, then checks the usual framework developer endpoints (Ignition, Telescope, Horizon, Spring Actuator, Symfony profiler). Anything exposed is reported with the exact `curl` to see it. A plain "not found" stays silent — it only counts when the response really carries internals.
@@ -649,6 +652,7 @@ Every check below comes with a proof that `verify` re-runs later. Findings that 
 - **SSRF** — the server fetches your canary URL and echoes it back.
 - **Server-side template injection (SSTI)** — a template expression is evaluated by the server. Confirmed by arithmetic: `{{1337*1337}}` must come back as `1787569`, which a plain reflection cannot produce.
 - **XML external entity (XXE)** — only against an endpoint whose request body is XML. The parser resolves an entity that reads a local file, and the file contents come back.
+- **Local file inclusion / path traversal** — a file, path, page, or template parameter that climbs out of the web root and returns the contents of `/etc/passwd` or `win.ini`, while a benign control value does not.
 
 Behind a login, two more run when you pass `--auth-marker`:
 

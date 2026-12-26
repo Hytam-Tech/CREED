@@ -2,12 +2,32 @@
 //! domain, dedupe, and bound the result. A provider that errors contributes its
 //! message and nothing else — one dead feed never sinks a discovery run.
 
+use futures::StreamExt;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::domain::web::ports::HostDiscovery;
+use crate::domain::web::ports::{HostDiscovery, Resolver};
 
 const MAX_HOSTS: usize = 5000;
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Resolve a random sibling label under `domain`; a non-empty address means
+/// the base domain has wildcard DNS and brute-force discovery can invent hosts.
+pub async fn wildcard_address(resolver: &dyn Resolver, domain: &str) -> Option<String> {
+    let domain = domain
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.');
+    if domain.is_empty() {
+        return None;
+    }
+    let probe = format!("{:08x}.{}", rand::random::<u32>(), domain);
+    match resolver.resolve(&probe).await {
+        Ok(resolved) => resolved.ip,
+        Err(_) => None,
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct DiscoverOutcome {
@@ -19,10 +39,27 @@ pub async fn discover(sources: &[Arc<dyn HostDiscovery>], domain: &str) -> Disco
     let mut hosts: BTreeSet<String> = BTreeSet::new();
     let mut errors = Vec::new();
 
-    for source in sources {
-        match source.discover(domain).await {
+    let results: Vec<(&'static str, Result<Vec<String>, String>)> = futures::stream::iter(sources)
+        .map(|source| {
+            let source = Arc::clone(source);
+            let domain = domain.to_string();
+            async move {
+                let name = source.name();
+                match tokio::time::timeout(DISCOVER_TIMEOUT, source.discover(&domain)).await {
+                    Ok(Ok(found)) => (name, Ok(found)),
+                    Ok(Err(error)) => (name, Err(error.to_string())),
+                    Err(_) => (name, Err("timed out".to_string())),
+                }
+            }
+        })
+        .buffer_unordered(sources.len().max(1))
+        .collect()
+        .await;
+
+    for (name, outcome) in results {
+        match outcome {
             Ok(found) => hosts.extend(found),
-            Err(error) => errors.push(format!("{}: {}", source.name(), error)),
+            Err(error) => errors.push(format!("{name}: {error}")),
         }
     }
 
@@ -77,6 +114,79 @@ mod tests {
                 error: true,
             }),
         ]
+    }
+
+    struct WildcardResolver;
+
+    #[async_trait]
+    impl Resolver for WildcardResolver {
+        async fn resolve(
+            &self,
+            host: &str,
+        ) -> Result<crate::domain::web::ports::ResolvedHost, crate::domain::web::ports::ResolveError>
+        {
+            Ok(crate::domain::web::ports::ResolvedHost {
+                host: host.to_string(),
+                ip: Some("203.0.113.9".to_string()),
+                cname: None,
+            })
+        }
+
+        async fn txt(
+            &self,
+            _name: &str,
+        ) -> Result<Vec<String>, crate::domain::web::ports::ResolveError> {
+            Ok(Vec::new())
+        }
+
+        async fn cname(
+            &self,
+            _name: &str,
+        ) -> Result<Vec<String>, crate::domain::web::ports::ResolveError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct NoDnsResolver;
+
+    #[async_trait]
+    impl Resolver for NoDnsResolver {
+        async fn resolve(
+            &self,
+            _host: &str,
+        ) -> Result<crate::domain::web::ports::ResolvedHost, crate::domain::web::ports::ResolveError>
+        {
+            Err(crate::domain::web::ports::ResolveError::Lookup(
+                "nxdomain".to_string(),
+            ))
+        }
+
+        async fn txt(
+            &self,
+            _name: &str,
+        ) -> Result<Vec<String>, crate::domain::web::ports::ResolveError> {
+            Ok(Vec::new())
+        }
+
+        async fn cname(
+            &self,
+            _name: &str,
+        ) -> Result<Vec<String>, crate::domain::web::ports::ResolveError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn detects_wildcard_dns_only_when_a_random_label_resolves() {
+        assert_eq!(
+            wildcard_address(&WildcardResolver, "example.com").await,
+            Some("203.0.113.9".to_string())
+        );
+        assert!(
+            wildcard_address(&NoDnsResolver, "example.com")
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]

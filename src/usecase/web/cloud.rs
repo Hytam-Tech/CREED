@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::domain::web::checks::{CheckContext, CheckFinding};
+use crate::domain::web::checks::{CheckContext, CheckFinding, Exploit, Proof};
 use crate::domain::web::finding::{Confidence, FindingKind, Severity};
 use crate::domain::web::hunt::registrable_domain;
 use crate::domain::web::ports::{FetchRequest, FetchResponse, HttpMethod, Transport};
@@ -91,22 +91,33 @@ pub async fn service_checks(
         if !is_positive(&response, probe.markers) {
             continue;
         }
-        findings.push(CheckFinding {
-            kind: FindingKind::Exposure,
-            severity: probe.severity,
-            confidence: Confidence::Confirmed,
-            title: probe.title.to_string(),
-            url,
-            detail: serde_json::json!({
-                "check": "cloud",
-                "service": probe.detail,
-                "port": probe.port,
-            }),
-            validation: Some(ValidationResult::confirmed(
-                ValidationMethod::Structural,
-                "service banner returned its identifying document",
-            )),
-        });
+        findings.push(
+            CheckFinding {
+                kind: FindingKind::Exposure,
+                severity: probe.severity,
+                confidence: Confidence::Confirmed,
+                title: probe.title.to_string(),
+                url: url.clone(),
+                detail: serde_json::json!({
+                    "check": "cloud",
+                    "service": probe.detail,
+                    "port": probe.port,
+                }),
+                validation: Some(ValidationResult::confirmed(
+                    ValidationMethod::Structural,
+                    "service banner returned its identifying document",
+                )),
+            }
+            .with_exploit(
+                Exploit::new(
+                    "An internal infrastructure service API answers unauthenticated on the public network",
+                    Proof::BodyContains {
+                        marker: probe.markers[0].to_string(),
+                    },
+                )
+                .curl(format!("curl -s '{url}'")),
+            ),
+        );
     }
 
     findings
@@ -130,15 +141,22 @@ pub fn bucket_candidates(host: &str) -> Vec<String> {
         .to_string();
 
     let mut names = vec![
-        label,
+        label.clone(),
         registrable.clone(),
         registrable.replace('.', "-"),
         host.clone(),
     ];
+    for suffix in [
+        "assets", "backup", "uploads", "media", "dev", "prod", "static",
+    ] {
+        if !label.is_empty() {
+            names.push(format!("{label}-{suffix}"));
+        }
+    }
     names.retain(|name| !name.is_empty());
     names.sort();
     names.dedup();
-    names.truncate(6);
+    names.truncate(12);
     names
 }
 
@@ -210,22 +228,33 @@ async fn probe_store(
     if !is_positive(&response, probe.markers) {
         return None;
     }
-    Some(CheckFinding {
-        kind: FindingKind::Exposure,
-        severity: Severity::High,
-        confidence: Confidence::Confirmed,
-        title: format!("{}: {}", probe.title, name),
-        url: url.to_string(),
-        detail: serde_json::json!({
-            "check": "cloud",
-            "provider": probe.provider,
-            "bucket": name,
-        }),
-        validation: Some(ValidationResult::confirmed(
-            ValidationMethod::Structural,
-            "provider listing document returned object keys",
-        )),
-    })
+    Some(
+        CheckFinding {
+            kind: FindingKind::Exposure,
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            title: format!("{}: {}", probe.title, name),
+            url: url.to_string(),
+            detail: serde_json::json!({
+                "check": "cloud",
+                "provider": probe.provider,
+                "bucket": name,
+            }),
+            validation: Some(ValidationResult::confirmed(
+                ValidationMethod::Structural,
+                "provider listing document returned object keys",
+            )),
+        }
+        .with_exploit(
+            Exploit::new(
+                "An object storage bucket allows unauthenticated listing, exposing stored files and backups",
+                Proof::BodyContains {
+                    marker: probe.markers[0].to_string(),
+                },
+            )
+            .curl(format!("curl -s '{url}' | head")),
+        ),
+    )
 }
 
 /// Firebase Realtime Database: a readable root returns data, not an error. A
@@ -246,22 +275,31 @@ async fn probe_firebase(
     if body.is_empty() || body == "null" || body.contains("\"error\"") {
         return None;
     }
-    Some(CheckFinding {
-        kind: FindingKind::Exposure,
-        severity: Severity::High,
-        confidence: Confidence::Confirmed,
-        title: format!("Public Firebase database: {}", name),
-        url: url.clone(),
-        detail: serde_json::json!({
-            "check": "cloud",
-            "provider": "firebase",
-            "bucket": name,
-        }),
-        validation: Some(ValidationResult::confirmed(
-            ValidationMethod::Structural,
-            "unauthenticated read returned database keys",
-        )),
-    })
+    Some(
+        CheckFinding {
+            kind: FindingKind::Exposure,
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            title: format!("Public Firebase database: {}", name),
+            url: url.clone(),
+            detail: serde_json::json!({
+                "check": "cloud",
+                "provider": "firebase",
+                "bucket": name,
+            }),
+            validation: Some(ValidationResult::confirmed(
+                ValidationMethod::Structural,
+                "unauthenticated read returned database keys",
+            )),
+        }
+        .with_exploit(
+            Exploit::new(
+                "Firebase Realtime Database permits unauthenticated reads, exposing application records",
+                Proof::JsonBody,
+            )
+            .curl(format!("curl -s '{url}' | head")),
+        ),
+    )
 }
 
 async fn fetch(
@@ -302,7 +340,7 @@ mod tests {
 
     #[test]
     fn candidates_are_bounded() {
-        assert!(bucket_candidates("a.b.c.d.example.com").len() <= 6);
+        assert!(bucket_candidates("a.b.c.d.example.com").len() <= 12);
     }
 
     #[test]

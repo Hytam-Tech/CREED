@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod checks;
+pub mod cookie_intel;
 pub mod cookie_verify;
 pub mod cookies;
 pub mod engagement;

@@ -1,15 +1,21 @@
 use super::*;
 
-/// Pages worth an access-control check: the root plus every page the crawl
-/// fetched, query stripped, deduplicated and bounded. A private page usually
-/// has no parameter, so injection points alone would miss it entirely.
+/// Pages worth an access-control check: the root plus every crawled page
+/// (preserving query strings so parameterized object pages like `?id=42` are
+/// tested), deduplicated and bounded.
 fn auth_candidates(context: &CheckContext<'_>) -> Vec<String> {
     let mut urls = vec![context.base_url.trim_end_matches('/').to_string()];
     let mut seen: std::collections::HashSet<String> = urls.iter().cloned().collect();
-    for page in context.pages.iter().take(MAX_PROBE_POINTS) {
-        let page = page.split('?').next().unwrap_or(page).trim_end_matches('/');
-        if !page.is_empty() && seen.insert(page.to_string()) {
-            urls.push(page.to_string());
+    for page in context.pages.iter().take(MAX_PROBE_POINTS * 2) {
+        let trimmed = page.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            urls.push(trimmed.to_string());
+        }
+        if let Some((bare, _)) = trimmed.split_once('?') {
+            let bare = bare.trim_end_matches('/');
+            if !bare.is_empty() && seen.insert(bare.to_string()) {
+                urls.push(bare.to_string());
+            }
         }
     }
     urls.truncate(32);
@@ -149,13 +155,23 @@ impl ExposureCheck for JwtAlgNoneCheck {
         let Some((header, token)) = find_jwt(context.headers) else {
             return Vec::new();
         };
+        let mut target_url = context.base_url.to_string();
+        for candidate in auth_candidates(context) {
+            if let Some(auth_resp) =
+                fetch_with(transport, context, &candidate, context.headers).await
+                && auth_resp.status == 200
+                && String::from_utf8_lossy(&auth_resp.body).contains(marker)
+            {
+                target_url = candidate;
+                break;
+            }
+        }
         for alg in JWT_ALGS {
             let Some(forged) = forge_alg_none(&token, alg) else {
                 continue;
             };
             let probe_headers = replace_header_value(context.headers, &token, &forged);
-            let Some(response) =
-                fetch_with(transport, context, context.base_url, &probe_headers).await
+            let Some(response) = fetch_with(transport, context, &target_url, &probe_headers).await
             else {
                 continue;
             };
@@ -173,7 +189,7 @@ impl ExposureCheck for JwtAlgNoneCheck {
                     severity: Severity::Critical,
                     confidence: Confidence::Confirmed,
                     title: format!("JWT accepts 'alg: {}' without a signature", alg),
-                    url: context.base_url.to_string(),
+                    url: target_url.clone(),
                     detail: serde_json::json!({
                         "check": "jwt-alg-none",
                         "header": header,
@@ -195,7 +211,7 @@ impl ExposureCheck for JwtAlgNoneCheck {
                     )
                     .curl(format!(
                         "curl -s -H '{}' '{}' | grep -o '{}'",
-                        header_value, context.base_url, marker
+                        header_value, target_url, marker
                     ))
                     .steps(&[
                         "Decode the token, set the header's alg to none, drop the signature",

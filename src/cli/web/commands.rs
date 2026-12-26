@@ -41,15 +41,80 @@ pub async fn scan(args: &[String]) -> Result<(), String> {
         (Arc::new(source), scope, label, count)
     } else {
         let raw = parsed.target.clone().expect("target checked");
-        let source = InventorySource::from_text(&raw);
-        let target = source
+        let base_source = InventorySource::from_text(&raw);
+        let target = base_source
             .targets_snapshot()
             .first()
             .cloned()
             .ok_or_else(|| format!("invalid target '{}'", raw))?;
-        let scope = Scope::from_domain(&target.host);
-        let label = target.host.clone();
-        (Arc::new(StaticSource::new(target)), scope, label, 1)
+        if parsed.passive_discover {
+            let resolver = SystemResolver::new();
+            if let Some(ip) = discover::wildcard_address(&resolver, &target.host).await {
+                eprintln!(
+                    "{} wildcard DNS: *.{} resolves to {}; feed hosts may be wildcard records",
+                    "[!]".yellow().bold(),
+                    target.host,
+                    ip
+                );
+            }
+            let sources: Vec<Arc<dyn crate::domain::web::ports::HostDiscovery>> = vec![
+                Arc::new(CrtShDiscovery::new()),
+                Arc::new(OtxDiscovery::new()),
+                Arc::new(RapidDnsDiscovery::new()),
+                Arc::new(HackerTargetDiscovery::new()),
+                Arc::new(UrlScanDiscovery::new()),
+            ];
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(20),
+                discover::discover(&sources, &target.host),
+            )
+            .await;
+            if let Ok(outcome) = outcome {
+                for error in &outcome.errors {
+                    eprintln!("{} {}", "[~]".yellow(), error);
+                }
+                let mut text = raw.clone();
+                for host in &outcome.hosts {
+                    if host != &target.host {
+                        text.push('\n');
+                        text.push_str(host);
+                    }
+                }
+                let source = InventorySource::from_text(&text);
+                let count = source.targets_snapshot().len();
+                println!(
+                    "{} passive discovery added {} host(s)",
+                    "[*]".bright_black(),
+                    count.saturating_sub(1)
+                );
+                let scope = Scope::from_domain(&target.host);
+                let label = target.host.clone();
+                (Arc::new(source), scope, label, count)
+            } else {
+                println!(
+                    "{} passive discovery timed out; scanning target only",
+                    "[~]".yellow()
+                );
+                let scope = Scope::from_domain(&target.host);
+                let label = target.host.clone();
+                (Arc::new(StaticSource::new(target)), scope, label, 1)
+            }
+        } else {
+            let scope = Scope::from_domain(&target.host);
+            let label = target.host.clone();
+            (Arc::new(StaticSource::new(target)), scope, label, 1)
+        }
+    };
+
+    let scope = if parsed.exclude_hosts.is_empty() {
+        scope
+    } else {
+        scope.with_deny(
+            parsed
+                .exclude_hosts
+                .iter()
+                .map(|host| crate::domain::web::scope::ScopeRule::Subdomain(host.clone())),
+        )
     };
 
     let engagement_id = parsed
@@ -116,21 +181,32 @@ pub async fn scan(args: &[String]) -> Result<(), String> {
                     if parsed.origin_insecure { "off" } else { "on" }
                 );
                 Arc::new(
-                    HttpTransport::with_origin(
+                    HttpTransport::with_origin_and_proxy(
                         scope,
                         host,
                         std::slice::from_ref(addr),
                         parsed.origin_insecure,
+                        parsed.proxy.as_deref(),
                     )
                     .map_err(|error| error.to_string())?,
                 )
             }
-            None => Arc::new(HttpTransport::new(scope).map_err(|error| error.to_string())?),
+            None => {
+                if let Some(proxy) = &parsed.proxy {
+                    println!("{} proxy {}", "[*]".bright_black(), proxy.cyan());
+                }
+                Arc::new(
+                    HttpTransport::with_proxy(scope, parsed.proxy.as_deref())
+                        .map_err(|error| error.to_string())?,
+                )
+            }
         }
     };
     let (transport, throttled) =
         crate::infra::web::fetch::pace::PacedTransport::new(transport, parsed.delay);
-    let transport: Arc<dyn crate::domain::web::ports::Transport> = Arc::new(transport);
+    let transport: Arc<dyn crate::domain::web::ports::Transport> = Arc::new(
+        crate::infra::web::fetch::cache::CachingTransport::new(Arc::new(transport)),
+    );
     if !parsed.delay.is_zero() {
         println!(
             "{} pacing requests at {} ms",
@@ -162,6 +238,30 @@ pub async fn scan(args: &[String]) -> Result<(), String> {
             "[!] --headless set but no browser found on PATH (set CREED_BROWSER); JS challenges stay unresolved"
         );
     }
+    let wordlist = match &parsed.wordlist {
+        Some(path) => {
+            let content = std::fs::read_to_string(path)
+                .map_err(|error| format!("cannot read wordlist '{}': {error}", path.display()))?;
+            let entries: Vec<String> = content
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(|line| {
+                    if line.starts_with('/') {
+                        line.to_string()
+                    } else {
+                        format!("/{line}")
+                    }
+                })
+                .collect();
+            if entries.is_empty() {
+                return Err(format!("wordlist '{}' has no paths", path.display()));
+            }
+            Some(entries)
+        }
+        None => None,
+    };
+
     let config = ScanConfig {
         engagement: engagement.clone(),
         concurrency: parsed
@@ -175,6 +275,7 @@ pub async fn scan(args: &[String]) -> Result<(), String> {
         verbose: parsed.verbose,
         depth: parsed.depth,
         max_pages: parsed.max_pages,
+        max_time: (parsed.max_time > Duration::ZERO).then_some(parsed.max_time),
         replay_cookies: parsed.replay_cookies,
         auth_marker: parsed.auth_marker.clone(),
         auth,
@@ -185,6 +286,11 @@ pub async fn scan(args: &[String]) -> Result<(), String> {
         headless: parsed.headless,
         seed: parsed.seed,
         throttled,
+        only_checks: parsed.only_checks.clone(),
+        exclude_checks: parsed.exclude_checks.clone(),
+        exclude_paths: parsed.exclude_paths.clone(),
+        wordlist,
+        ports: parsed.ports.clone(),
     };
 
     println!(
@@ -267,6 +373,16 @@ pub async fn discover_cmd(args: &[String]) -> Result<(), String> {
     let domain = crate::domain::web::hunt::normalize_host(&domain)
         .ok_or_else(|| format!("invalid domain '{}'", domain))?;
 
+    let resolver = SystemResolver::new();
+    if let Some(ip) = discover::wildcard_address(&resolver, &domain).await {
+        eprintln!(
+            "{} wildcard DNS: *.{} resolves to {}; brute-force feeds may include non-existent hosts",
+            "[!]".yellow().bold(),
+            domain,
+            ip
+        );
+    }
+
     let sources: Vec<Arc<dyn crate::domain::web::ports::HostDiscovery>> = vec![
         Arc::new(CrtShDiscovery::new()),
         Arc::new(OtxDiscovery::new()),
@@ -339,7 +455,8 @@ pub async fn report_cmd(args: &[String]) -> Result<(), String> {
     let engagement: Engagement = toml::from_str(&engagement_text)
         .map_err(|error| format!("cannot parse engagement.toml: {}", error))?;
 
-    let store = SqliteStore::open(dir.join("creed.db")).map_err(|error| error.to_string())?;
+    let (store, history) = SqliteStore::open_report(&dir.join("creed.db"), &engagement)
+        .map_err(|error| error.to_string())?;
     let hosts = store
         .load_hosts(&engagement.id)
         .await
@@ -374,13 +491,15 @@ pub async fn report_cmd(args: &[String]) -> Result<(), String> {
         .load_target_statuses(&engagement.id)
         .await
         .map_err(|error| error.to_string())?;
-    let rendered = report::render(
+    drop(store);
+    let rendered = report::render_with_history(
         &engagement,
         &hosts,
         &findings,
         &instances,
         &statuses,
         &errors,
+        Some(&history),
     );
     report::write(&dir, &rendered).map_err(|error| format!("cannot write report: {}", error))?;
 
@@ -469,6 +588,7 @@ pub async fn verify_cmd(args: &[String]) -> Result<(), String> {
     let mut cookies: Vec<String> = Vec::new();
     let mut headers: Vec<String> = Vec::new();
     let mut bearer: Option<String> = None;
+    let mut proxy: Option<String> = None;
     let mut impersonate = false;
     let mut index = 0;
     while index < args.len() {
@@ -483,6 +603,7 @@ pub async fn verify_cmd(args: &[String]) -> Result<(), String> {
             "--cookie" => cookies.push(take_value(args, &mut index, inline)?),
             "--header" => headers.push(take_value(args, &mut index, inline)?),
             "--bearer" => bearer = Some(take_value(args, &mut index, inline)?),
+            "--proxy" => proxy = Some(take_value(args, &mut index, inline)?),
             "--impersonate" => impersonate = true,
             "--help" | "-h" => {
                 print_help(HelpScope::Verify);
@@ -516,7 +637,10 @@ pub async fn verify_cmd(args: &[String]) -> Result<(), String> {
                 .map_err(|error| error.to_string())?,
         )
     } else {
-        Box::new(HttpTransport::new(scope).map_err(|error| error.to_string())?)
+        Box::new(
+            HttpTransport::with_proxy(scope, proxy.as_deref())
+                .map_err(|error| error.to_string())?,
+        )
     };
     // under a session is re-checked under that same session, not anonymously.
     let auth = AuthContext::from_parts(&headers, &cookies, bearer.as_deref())?;

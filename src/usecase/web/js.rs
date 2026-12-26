@@ -350,37 +350,330 @@ fn origin_of(base_url: &str) -> Option<String> {
     Some(base_url[..host_end].to_string())
 }
 
-/// Same-origin API paths embedded in a JS bundle, e.g. `fetch("/api/products")`
-/// or a bare `"/api/health"` literal. Minified bundles keep these as string
-/// constants, so a scan for the `/api/` token recovers routes the static path
-/// list would never guess.
+/// Same-origin API paths embedded in a JS bundle across common REST/GraphQL
+/// route prefixes (`/api/`, `/v1/`, `/v2/`, `/v3/`, `/graphql`, `/rest/`,
+/// `/internal/`). Minified bundles keep these as string constants.
 pub fn api_endpoints(js: &str, base_url: &str) -> Vec<String> {
-    const MAX_ENDPOINTS: usize = 40;
+    const MAX_ENDPOINTS: usize = 60;
+    const PREFIXES: &[&str] = &[
+        "/api/",
+        "/v1/",
+        "/v2/",
+        "/v3/",
+        "/rest/",
+        "/internal/",
+        "/graphql",
+    ];
     let Some(origin) = origin_of(base_url) else {
         return Vec::new();
     };
 
     let mut endpoints = Vec::new();
-    let mut rest = js;
-    while let Some(index) = rest.find("/api/") {
-        let after = &rest[index + "/api/".len()..];
-        let tail: String = after
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '/' || *c == '-' || *c == '_')
-            .collect();
-        let path = format!("/api/{}", tail.trim_end_matches('/'));
-        if path.len() > "/api/".len() {
-            let url = format!("{}{}", origin, path);
-            if !endpoints.contains(&url) {
-                endpoints.push(url);
+    for prefix in PREFIXES {
+        let mut rest = js;
+        while let Some(index) = rest.find(prefix) {
+            // Skip full cross-origin URLs like `https://cdn.example.com/api/ignored`
+            // unless the host matches our origin.
+            let before = &rest[..index];
+            let preceding_host_mismatch = before
+                .rsplit(['"', '\'', '`', ' ', '(', '\n'])
+                .next()
+                .is_some_and(|token| {
+                    (token.starts_with("http://") || token.starts_with("https://"))
+                        && !token.starts_with(&origin)
+                });
+            let after = &rest[index + prefix.len()..];
+            if !preceding_host_mismatch {
+                let tail: String = after
+                    .chars()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric()
+                            || *c == '/'
+                            || *c == '-'
+                            || *c == '_'
+                            || *c == '.'
+                    })
+                    .collect();
+                let clean_tail = tail.trim_end_matches('/');
+                let path = if *prefix == "/graphql" {
+                    format!("/graphql{clean_tail}")
+                } else {
+                    format!("{prefix}{clean_tail}")
+                };
+                if path.len() > prefix.len() || *prefix == "/graphql" {
+                    let url = format!("{origin}{path}");
+                    if !endpoints.contains(&url) {
+                        endpoints.push(url);
+                    }
+                }
             }
-        }
-        rest = after;
-        if endpoints.len() >= MAX_ENDPOINTS {
-            break;
+            rest = after;
+            if endpoints.len() >= MAX_ENDPOINTS {
+                return endpoints;
+            }
         }
     }
     endpoints
+}
+
+/// Origins listed in a CSP `connect-src` directive (falling back to
+/// `default-src`). Only absolute http(s) origins are returned: `'self'`,
+/// scheme-only sources, and wildcards are left to the caller's scope rules.
+pub fn csp_connect_origins(csp: &str, base_url: &str) -> Vec<String> {
+    const MAX_ORIGINS: usize = 16;
+    let base_origin = origin_of(base_url).unwrap_or_default();
+    let mut directives = csp.split(';').filter_map(|part| {
+        let mut tokens = part.split_whitespace();
+        let name = tokens.next()?.to_ascii_lowercase();
+        Some((name, tokens))
+    });
+    let mut collected: Vec<&str> = Vec::new();
+    for (name, tokens) in &mut directives {
+        if name == "connect-src" {
+            collected = tokens.collect();
+            break;
+        }
+        if name == "default-src" {
+            collected = tokens.collect();
+        }
+    }
+    let mut origins = Vec::new();
+    for token in collected {
+        let Some(origin) = parse_origin(token) else {
+            continue;
+        };
+        if origin != base_origin && !origins.contains(&origin) {
+            origins.push(origin);
+        }
+        if origins.len() >= MAX_ORIGINS {
+            break;
+        }
+    }
+    origins
+}
+
+/// Absolute http(s) origins embedded in a JavaScript bundle or HTML body.
+pub fn embedded_origins(text: &str, base_url: &str) -> Vec<String> {
+    const MAX_ORIGINS: usize = 32;
+    let base_origin = origin_of(base_url).unwrap_or_default();
+    let mut origins = Vec::new();
+    for scheme in ["https://", "http://"] {
+        let mut rest = text;
+        while let Some(index) = rest.find(scheme) {
+            rest = &rest[index..];
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | '(')
+                })
+                .unwrap_or(rest.len());
+            if let Some(origin) = parse_origin(&rest[..end])
+                && origin != base_origin
+                && !origins.contains(&origin)
+            {
+                origins.push(origin);
+                if origins.len() >= MAX_ORIGINS {
+                    return origins;
+                }
+            }
+            rest = &rest[scheme.len()..];
+        }
+    }
+    origins
+}
+
+fn parse_origin(raw: &str) -> Option<String> {
+    let raw = raw.trim().trim_end_matches(['/', ',', ';']);
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty()
+        || authority.contains('*')
+        || authority.contains('$')
+        || authority.contains('{')
+        || authority.contains('}')
+        || authority.contains(' ')
+    {
+        return None;
+    }
+    let authority = authority.to_ascii_lowercase();
+    Some(format!("{scheme}://{authority}"))
+}
+
+/// Extract same-origin paths listed in `robots.txt` (`Disallow:` and `Allow:`).
+pub fn robots_paths(body: &str, base_url: &str) -> Vec<String> {
+    const MAX_ROBOTS: usize = 64;
+    let Some(origin) = origin_of(base_url) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for line in body.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        if key != "disallow" && key != "allow" {
+            continue;
+        }
+        let path = val.trim();
+        if !path.starts_with('/') || path == "/" || path.contains('*') || path.contains('$') {
+            continue;
+        }
+        let full = format!("{origin}{}", path.trim_end_matches('/'));
+        if !urls.contains(&full) {
+            urls.push(full);
+        }
+        if urls.len() >= MAX_ROBOTS {
+            break;
+        }
+    }
+    urls
+}
+
+/// Extract same-origin URLs from `sitemap.xml` `<loc>...</loc>` entries.
+pub fn sitemap_urls(body: &str, base_url: &str) -> Vec<String> {
+    const MAX_SITEMAP: usize = 100;
+    let Some(origin) = origin_of(base_url) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<loc>") {
+        let after = &rest[start + "<loc>".len()..];
+        let Some(end) = after.find("</loc>") else {
+            break;
+        };
+        let loc = after[..end].trim();
+        if loc.starts_with(&origin) {
+            let clean = loc.trim_end_matches('/').to_string();
+            if !urls.contains(&clean) {
+                urls.push(clean);
+            }
+        }
+        rest = &after[end + "</loc>".len()..];
+        if urls.len() >= MAX_SITEMAP {
+            break;
+        }
+    }
+    urls
+}
+
+/// Parse an OpenAPI / Swagger JSON document into concrete `InjectionPoint`s
+/// (query params, JSON request bodies, and XML request bodies so `XxeCheck`
+/// and API checks can probe real API endpoints).
+pub fn openapi_injection_points(spec: &[u8], base_url: &str) -> Vec<InjectionPoint> {
+    const MAX_OPENAPI_POINTS: usize = 48;
+    let Some(origin) = origin_of(base_url) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(spec) else {
+        return Vec::new();
+    };
+    let Some(paths) = doc.get("paths").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut points = Vec::new();
+    for (route, methods) in paths {
+        if !route.starts_with('/') {
+            continue;
+        }
+        let concrete_route = route
+            .replace("{id}", "1")
+            .replace("{slug}", "sample")
+            .replace("{uuid}", "00000000-0000-0000-0000-000000000001");
+        if concrete_route.contains('{') {
+            continue;
+        }
+        let Some(methods_obj) = methods.as_object() else {
+            continue;
+        };
+        let url_base = format!("{origin}{concrete_route}");
+        for (verb, op) in methods_obj {
+            let Some(http_method) = crate::domain::web::ports::HttpMethod::parse(verb) else {
+                continue;
+            };
+            if let Some(params) = op.get("parameters").and_then(|v| v.as_array()) {
+                for param in params {
+                    let location = param.get("in").and_then(|v| v.as_str()).unwrap_or("");
+                    let Some(name) = param.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if location == "query" && valid_param(name) {
+                        push_point(
+                            &mut points,
+                            InjectionPoint {
+                                url: query_with(&url_base, name),
+                                param: name.to_string(),
+                                method: http_method,
+                                body: None,
+                            },
+                        );
+                    }
+                    if points.len() >= MAX_OPENAPI_POINTS {
+                        return points;
+                    }
+                }
+            }
+            if let Some(content) = op
+                .get("requestBody")
+                .and_then(|rb| rb.get("content"))
+                .and_then(|c| c.as_object())
+            {
+                if content.keys().any(|ct| ct.contains("xml")) {
+                    push_point(
+                        &mut points,
+                        InjectionPoint {
+                            url: url_base.clone(),
+                            param: "xml".to_string(),
+                            method: crate::domain::web::ports::HttpMethod::Post,
+                            body: Some(format!(
+                                "<request>{}</request>",
+                                crate::domain::web::checks::INJECTION_PLACEHOLDER
+                            )),
+                        },
+                    );
+                } else if let Some(json_media) = content
+                    .iter()
+                    .find(|(ct, _)| ct.contains("json"))
+                    .map(|(_, v)| v)
+                    && let Some(props) = json_media
+                        .get("schema")
+                        .and_then(|s| s.get("properties"))
+                        .and_then(|p| p.as_object())
+                {
+                    for field in props.keys().take(4) {
+                        let body = format!(
+                            "{{\"{field}\":\"{}\"}}",
+                            crate::domain::web::checks::INJECTION_PLACEHOLDER
+                        );
+                        push_point(
+                            &mut points,
+                            InjectionPoint {
+                                url: url_base.clone(),
+                                param: field.clone(),
+                                method: http_method,
+                                body: Some(body),
+                            },
+                        );
+                        if points.len() >= MAX_OPENAPI_POINTS {
+                            return points;
+                        }
+                    }
+                }
+            }
+            if points.len() >= MAX_OPENAPI_POINTS {
+                return points;
+            }
+        }
+    }
+    points
 }
 
 /// Query-string parameter names a bundle writes into API calls, e.g.
@@ -557,6 +850,31 @@ mod tests {
         ));
         assert!(is_vendor_bundle("https://x/bootstrap.bundle.min.js"));
         assert!(!is_vendor_bundle("https://x/assets/app.main.js"));
+    }
+
+    #[test]
+    fn extracts_connect_src_and_embedded_origins() {
+        let csp = "default-src 'self'; connect-src 'self' https://workers.example.com https://analytics.example.com https://challenges.cloudflare.com; img-src *";
+        let origins = csp_connect_origins(csp, "https://example.com/");
+        assert_eq!(
+            origins,
+            vec![
+                "https://workers.example.com".to_string(),
+                "https://analytics.example.com".to_string(),
+                "https://challenges.cloudflare.com".to_string(),
+            ]
+        );
+        let js = r#"fetch("https://workers.example.com/feedback");const api="https://API.example.com:8443/v1";"#;
+        assert_eq!(
+            embedded_origins(js, "https://example.com/"),
+            vec![
+                "https://workers.example.com".to_string(),
+                "https://api.example.com:8443".to_string(),
+            ]
+        );
+        assert!(
+            csp_connect_origins("connect-src 'self' https:", "https://example.com/").is_empty()
+        );
     }
 
     #[test]
@@ -763,6 +1081,59 @@ mod tests {
         assert_eq!(
             script_urls(html, "https://example.com/"),
             vec!["https://example.com/Main.JS".to_string()]
+        );
+    }
+
+    #[test]
+    fn extracts_modern_api_prefixes_robots_sitemap_and_openapi() {
+        let js = r#"fetch("/v2/orders");axios.get("/graphql");const u="/rest/users";"#;
+        let eps = api_endpoints(js, "https://app.example.com/");
+        assert!(eps.contains(&"https://app.example.com/v2/orders".to_string()));
+        assert!(eps.contains(&"https://app.example.com/graphql".to_string()));
+        assert!(eps.contains(&"https://app.example.com/rest/users".to_string()));
+
+        let robots =
+            "User-agent: *\nDisallow: /internal-panel/\nAllow: /public/docs\nDisallow: /wild/*\n";
+        let r = robots_paths(robots, "https://app.example.com/");
+        assert_eq!(
+            r,
+            vec![
+                "https://app.example.com/internal-panel".to_string(),
+                "https://app.example.com/public/docs".to_string(),
+            ]
+        );
+
+        let sitemap = "<urlset><url><loc>https://app.example.com/pricing/</loc></url><url><loc>https://other.invalid/x</loc></url></urlset>";
+        assert_eq!(
+            sitemap_urls(sitemap, "https://app.example.com/"),
+            vec!["https://app.example.com/pricing".to_string()]
+        );
+
+        let spec = br#"{
+          "openapi": "3.0.0",
+          "paths": {
+            "/api/items/{id}": {
+              "get": { "parameters": [{ "name": "filter", "in": "query" }] },
+              "post": { "requestBody": { "content": { "application/xml": {} } } }
+            },
+            "/api/users": {
+              "put": { "requestBody": { "content": { "application/json": { "schema": { "properties": { "name": { "type": "string" } } } } } } }
+            }
+          }
+        }"#;
+        let pts = openapi_injection_points(spec, "https://app.example.com/");
+        assert!(
+            pts.iter()
+                .any(|p| p.url == "https://app.example.com/api/items/1?filter=__creed_probe__")
+        );
+        assert!(
+            pts.iter()
+                .any(|p| p.body.as_deref() == Some("<request>__creed_probe__</request>"))
+        );
+        assert!(
+            pts.iter().any(
+                |p| p.method == crate::domain::web::ports::HttpMethod::Put && p.param == "name"
+            )
         );
     }
 }
