@@ -33,6 +33,7 @@ pub struct CredentialVerifier {
 impl CredentialVerifier {
     pub fn new() -> Self {
         let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
             .user_agent("creed-audit/0.1")
@@ -180,9 +181,18 @@ fn supabase_project_ref(jwt: &str) -> Option<String> {
 }
 
 fn find_aws_secret(text: &str) -> Option<String> {
-    let re =
-        Regex::new(r#"(?i)aws[_-]?secret[_-]?access[_-]?key\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})"#)
-            .ok()?;
+    let re = Regex::new(
+        r#"(?i)(?:aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|secretAccessKey|aws[_-]?secret[_-]?key)\s*["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})(?:[^A-Za-z0-9/+=]|$)"#,
+    )
+    .ok()?;
+    re.captures(text).map(|c| c[1].to_string())
+}
+
+fn find_aws_session_token(text: &str) -> Option<String> {
+    let re = Regex::new(
+        r#"(?i)(?:aws[_-]?session[_-]?token|session[_-]?token|sessionToken|security[_-]?token)\s*["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{16,})"#,
+    )
+    .ok()?;
     re.captures(text).map(|c| c[1].to_string())
 }
 
@@ -199,7 +209,12 @@ fn find_twilio_secret(text: &str) -> Option<String> {
     re.captures(text).map(|c| c[1].to_string())
 }
 
-async fn verify_aws_sigv4(client: &Client, access_key: &str, secret: &str) -> VerificationStatus {
+async fn verify_aws_sigv4(
+    client: &Client,
+    access_key: &str,
+    secret: &str,
+    session_token: Option<&str>,
+) -> VerificationStatus {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -210,11 +225,22 @@ async fn verify_aws_sigv4(client: &Client, access_key: &str, secret: &str) -> Ve
     let host = "sts.amazonaws.com";
     let body = "Action=GetCallerIdentity&Version=2011-06-15";
     let content_type = "application/x-www-form-urlencoded; charset=utf-8";
-    let canonical_headers = format!(
-        "content-type:{}\nhost:{}\nx-amz-date:{}\n",
-        content_type, host, amz_date
-    );
-    let signed_headers = "content-type;host;x-amz-date";
+    let (canonical_headers, signed_headers) = match session_token {
+        Some(token) => (
+            format!(
+                "content-type:{}\nhost:{}\nx-amz-date:{}\nx-amz-security-token:{}\n",
+                content_type, host, amz_date, token
+            ),
+            "content-type;host;x-amz-date;x-amz-security-token",
+        ),
+        None => (
+            format!(
+                "content-type:{}\nhost:{}\nx-amz-date:{}\n",
+                content_type, host, amz_date
+            ),
+            "content-type;host;x-amz-date",
+        ),
+    };
     let canonical_request = format!(
         "POST\n/\n\n{}\n{}\n{}",
         canonical_headers,
@@ -235,14 +261,15 @@ async fn verify_aws_sigv4(client: &Client, access_key: &str, secret: &str) -> Ve
         &signature,
     );
 
-    let res = client
+    let mut req = client
         .post(format!("https://{}/", host))
         .header("Content-Type", content_type)
         .header("X-Amz-Date", &amz_date)
-        .header("Authorization", authorization)
-        .body(body.to_string())
-        .send()
-        .await;
+        .header("Authorization", authorization);
+    if let Some(token) = session_token {
+        req = req.header("X-Amz-Security-Token", token);
+    }
+    let res = req.body(body.to_string()).send().await;
 
     match res {
         Ok(r) if r.status().is_success() => {

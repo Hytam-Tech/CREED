@@ -92,20 +92,30 @@ impl PathSignature {
         let content_type = header_value(&response.headers, "content-type").unwrap_or_default();
 
         match self {
-            Self::EnvFile => body.lines().any(|line| {
-                let line = line.trim();
-                !line.is_empty()
-                    && !line.starts_with('#')
-                    && line
-                        .split_once('=')
-                        .map(|(key, value)| {
-                            !value.trim().is_empty()
-                                && key.chars().all(|c| {
-                                    c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()
-                                })
-                        })
-                        .unwrap_or(false)
-            }),
+            Self::EnvFile => {
+                let trimmed = body.trim_start();
+                if content_type.contains("html")
+                    || trimmed.starts_with("<!")
+                    || trimmed.starts_with("<html")
+                {
+                    return false;
+                }
+                body.lines().any(|line| {
+                    let line = line.trim();
+                    !line.is_empty()
+                        && !line.starts_with('#')
+                        && line
+                            .split_once('=')
+                            .map(|(key, value)| {
+                                !key.is_empty()
+                                    && !value.trim().is_empty()
+                                    && key.chars().all(|c| {
+                                        c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()
+                                    })
+                            })
+                            .unwrap_or(false)
+                })
+            }
             Self::GitHead => {
                 let head = body.trim();
                 head.starts_with("ref: refs/")
@@ -354,7 +364,8 @@ pub fn looks_like_soft_404(response: &FetchResponse, calibration: &Calibration) 
 
 /// True when a response is a CDN/WAF block or bot-challenge page rather than an
 /// origin answer. A fronted host that answers every unknown path with a uniform
-/// challenge (Cloudflare/Vercel 403) must not manufacture a finding per path.
+/// challenge (Cloudflare/Vercel 403) must not manufacture a finding per path,
+/// while a real origin JSON/app 403 behind a CDN must not falsely block a host.
 pub fn looks_like_block(response: &FetchResponse) -> bool {
     if !matches!(response.status, 403 | 503 | 429) {
         return false;
@@ -365,10 +376,54 @@ pub fn looks_like_block(response: &FetchResponse) -> bool {
             .iter()
             .any(|(key, _)| key.eq_ignore_ascii_case(name))
     };
-    if has("cf-mitigated") || has("x-vercel-mitigated") || has("x-sucuri-id") {
+    if has("cf-mitigated")
+        || has("x-vercel-mitigated")
+        || has("x-sucuri-id")
+        || has("x-amzn-waf-action")
+    {
         return true;
     }
-    fingerprint_waf(&response.headers, &String::from_utf8_lossy(&response.body)).is_some()
+    let body = String::from_utf8_lossy(&response.body);
+    if looks_like_challenge_page(&body) {
+        return true;
+    }
+    if response.status == 429 {
+        return true;
+    }
+    if fingerprint_waf(&response.headers, &body).is_none() {
+        return false;
+    }
+    // A JSON API response from the origin (e.g. `{"error":"forbidden"}`) behind
+    // Cloudflare/Vercel/CloudFront is an application 403, not a WAF block.
+    let content_type = header_value(&response.headers, "content-type").unwrap_or_default();
+    let trimmed = body.trim_start();
+    if content_type.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    const WAF_BLOCK_MARKERS: &[&str] = &[
+        "access denied",
+        "request blocked",
+        "blocked by",
+        "forbidden by",
+        "attention required",
+        "error 1020",
+        "error 1015",
+        "reference #",
+        "cloudflare",
+        "sucuri",
+        "incapsula",
+        "imperva",
+        "akamai",
+        "cloudfront",
+        "vercel",
+        "edgecast",
+        "ray id",
+    ];
+    body.trim().is_empty()
+        || WAF_BLOCK_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
 }
 
 /// A challenge page judged by its body alone, status-independent. Needed after
@@ -427,6 +482,19 @@ pub fn fingerprint_waf(headers: &[(String, String)], body: &str) -> Option<Strin
     }
     if body.contains("Attention Required! | Cloudflare") {
         return Some("cloudflare".to_string());
+    }
+    let f5_cookie = headers.iter().any(|(key, value)| {
+        if !key.eq_ignore_ascii_case("set-cookie") {
+            return false;
+        }
+        let lower = value.to_ascii_lowercase();
+        lower.starts_with("bigipserver")
+            || lower
+                .strip_prefix("ts")
+                .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+    });
+    if f5_cookie || (body.contains("Request Rejected") && body.contains("support ID")) {
+        return Some("f5".to_string());
     }
     None
 }
@@ -614,6 +682,7 @@ pub enum Proof {
     PortsOpen { ports: Vec<u16> },
     EmailPosture { domain: String, title: String },
     CertInvalid { reason: String },
+    Takeover { cname: String, marker: String },
 }
 
 #[async_trait]
@@ -768,6 +837,22 @@ mod tests {
         )));
         // An origin 403 with no WAF fingerprint is a real protected path.
         assert!(!looks_like_block(&response(403, &[], b"forbidden")));
+        // A JSON API 403 behind a CDN is an origin response, not a WAF block.
+        assert!(!looks_like_block(&response(
+            403,
+            &[
+                ("cf-ray", "8a1b2c3d"),
+                ("server", "cloudflare"),
+                ("content-type", "application/json"),
+            ],
+            br#"{"error":"forbidden"}"#,
+        )));
+        // An app HTML 403 behind a CDN with no WAF block markers is origin, not WAF.
+        assert!(!looks_like_block(&response(
+            403,
+            &[("x-vercel-id", "sin1::abc"), ("content-type", "text/html"),],
+            b"<html><body><h1>Directory listing disabled</h1></body></html>",
+        )));
         // A 200 is never a block.
         assert!(!looks_like_block(&response(200, &[], b"ok")));
     }
@@ -787,6 +872,25 @@ mod tests {
             Some("akamai".to_string())
         );
         assert_eq!(fingerprint_waf(&[], "hello"), None);
+    }
+
+    #[test]
+    fn fingerprint_waf_recognizes_f5_cookies_and_reject_pages() {
+        let headers = vec![(
+            "Set-Cookie".to_string(),
+            "TS01963b42=abc; Path=/".to_string(),
+        )];
+        assert_eq!(fingerprint_waf(&headers, ""), Some("f5".to_string()));
+        let bigip = vec![(
+            "set-cookie".to_string(),
+            "BIGipServer~pool=rd1o0ffff0a82053bo8080".to_string(),
+        )];
+        assert_eq!(fingerprint_waf(&bigip, ""), Some("f5".to_string()));
+        assert_eq!(
+            fingerprint_waf(&[], "Request Rejected support ID 123"),
+            Some("f5".to_string())
+        );
+        assert_eq!(fingerprint_waf(&[], "ok"), None);
     }
 
     #[test]

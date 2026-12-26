@@ -129,14 +129,53 @@ pub async fn evaluate(
             }
         }
         Proof::TimeDelay { seconds } => {
+            let baseline_ms = if let Some(control_url) = finding
+                .detail
+                .get("control_url")
+                .and_then(|value| value.as_str())
+            {
+                let control_body = finding
+                    .detail
+                    .get("control_body")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string);
+                match request_with_body(
+                    transport,
+                    finding,
+                    control_url,
+                    control_body,
+                    timeout,
+                    max_body,
+                    &[],
+                )
+                .await
+                {
+                    Ok(control) => control.elapsed_ms,
+                    Err(error) => return Outcome::new(Verdict::Gone, error),
+                }
+            } else {
+                0
+            };
+            let required_delta_ms = u128::from(seconds) * 1_000;
+            let threshold_ms = if baseline_ms > 0 {
+                baseline_ms + required_delta_ms.saturating_sub(500)
+            } else {
+                required_delta_ms
+            };
             match get(transport, finding, timeout, max_body, &[]).await {
-                Ok(response) if response.elapsed_ms >= u128::from(seconds) * 1_000 => Outcome::new(
+                Ok(response) if response.elapsed_ms >= threshold_ms => Outcome::new(
                     Verdict::Verified,
-                    format!("still delayed {}ms", response.elapsed_ms),
+                    format!(
+                        "still delayed {}ms (baseline {}ms)",
+                        response.elapsed_ms, baseline_ms
+                    ),
                 ),
                 Ok(response) => Outcome::new(
                     Verdict::Stale,
-                    format!("no delay now ({}ms)", response.elapsed_ms),
+                    format!(
+                        "no delay now ({}ms vs baseline {}ms)",
+                        response.elapsed_ms, baseline_ms
+                    ),
                 ),
                 Err(error) => Outcome::new(Verdict::Gone, error),
             }
@@ -382,6 +421,36 @@ pub async fn evaluate(
             }
             None => Outcome::new(Verdict::Skipped, "finding has no resolvable URL"),
         },
+        Proof::Takeover { cname, marker } => {
+            if let Ok(records) = resolver.cname(&finding.hostname).await
+                && !records.is_empty()
+            {
+                let expected = cname.trim().trim_end_matches('.').to_ascii_lowercase();
+                let still_delegated = records.iter().any(|record| {
+                    record.trim().trim_end_matches('.').to_ascii_lowercase() == expected
+                });
+                if !still_delegated {
+                    return Outcome::new(
+                        Verdict::Stale,
+                        format!("CNAME no longer points to {}", cname),
+                    );
+                }
+            }
+            match get(transport, finding, timeout, max_body, &[]).await {
+                Ok(response)
+                    if body_text(&response)
+                        .to_ascii_lowercase()
+                        .contains(&marker.to_ascii_lowercase()) =>
+                {
+                    Outcome::new(
+                        Verdict::Verified,
+                        format!("dangling marker '{}' still served for {}", marker, cname),
+                    )
+                }
+                Ok(_) => Outcome::new(Verdict::Stale, "dangling provider marker no longer present"),
+                Err(error) => Outcome::new(Verdict::Gone, error),
+            }
+        }
     }
 }
 
@@ -410,28 +479,51 @@ async fn request(
     max_body: usize,
     headers: &[(String, String)],
 ) -> Result<FetchResponse, String> {
-    let method = match finding
-        .detail
-        .get("method")
-        .and_then(|value| value.as_str())
-    {
-        Some("POST") => HttpMethod::Post,
-        _ => HttpMethod::Get,
-    };
     let body = finding
         .detail
         .get("body")
         .and_then(|value| value.as_str())
         .map(str::to_string);
+    request_with_body(transport, finding, url, body, timeout, max_body, headers).await
+}
+
+async fn request_with_body(
+    transport: &dyn Transport,
+    finding: &Finding,
+    url: &str,
+    body: Option<String>,
+    timeout: Duration,
+    max_body: usize,
+    headers: &[(String, String)],
+) -> Result<FetchResponse, String> {
+    let method = finding
+        .detail
+        .get("method")
+        .and_then(|value| value.as_str())
+        .and_then(HttpMethod::parse)
+        .unwrap_or(HttpMethod::Get);
     let mut headers = headers.to_vec();
-    if body.is_some()
+    if let Some(saved_headers) = finding.detail.get("headers").and_then(|v| v.as_array()) {
+        for pair in saved_headers {
+            if let (Some(name), Some(value)) = (
+                pair.get(0).and_then(|v| v.as_str()),
+                pair.get(1).and_then(|v| v.as_str()),
+            ) && !headers
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+            {
+                headers.push((name.to_string(), value.to_string()));
+            }
+        }
+    }
+    if let Some(body) = &body
         && !headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
     {
         headers.push((
             "content-type".to_string(),
-            "application/x-www-form-urlencoded".to_string(),
+            crate::usecase::web::checks::infer_content_type(body).to_string(),
         ));
     }
     let fetch = FetchRequest {
@@ -961,6 +1053,102 @@ mod tests {
             response(200, &[], b"private-dash"),
         );
         let outcome = run(&f, responses).await;
+        assert_eq!(outcome.verdict, Verdict::Verified);
+    }
+
+    #[tokio::test]
+    async fn takeover_proof_verifies_marker_and_goes_stale_when_reclaimed() {
+        let f = finding(
+            "https://sub.example.com/",
+            serde_json::json!({
+                "impact": "x",
+                "proof": {
+                    "kind": "takeover",
+                    "cname": "cname.vercel-dns.com",
+                    "marker": "DEPLOYMENT_NOT_FOUND"
+                }
+            }),
+        );
+        let mut responses = HashMap::new();
+        responses.insert(
+            "https://sub.example.com/".to_string(),
+            response(404, &[], b"DEPLOYMENT_NOT_FOUND"),
+        );
+        assert_eq!(run(&f, responses).await.verdict, Verdict::Verified);
+
+        let mut responses = HashMap::new();
+        responses.insert(
+            "https://sub.example.com/".to_string(),
+            response(200, &[], b"<html>live app</html>"),
+        );
+        assert_eq!(run(&f, responses).await.verdict, Verdict::Stale);
+    }
+
+    #[tokio::test]
+    async fn time_delay_with_control_rejects_consistently_slow_server() {
+        let probe_url = "https://example.com/search?q=sleep";
+        let control_url = "https://example.com/search?q=creed1";
+        let f = finding_detail(
+            probe_url,
+            serde_json::json!({
+                "exploit": { "proof": { "kind": "time_delay", "seconds": 3 } },
+                "control_url": control_url,
+            }),
+        );
+        let mut slow_probe = response(200, &[], b"ok");
+        slow_probe.elapsed_ms = 3_400;
+        let mut slow_control = response(200, &[], b"ok");
+        slow_control.elapsed_ms = 3_200;
+        let mut responses = HashMap::new();
+        responses.insert(probe_url.to_string(), slow_probe);
+        responses.insert(control_url.to_string(), slow_control);
+        assert_eq!(
+            run(&f, responses).await.verdict,
+            Verdict::Stale,
+            "uniformly slow server must not verify as blind SQLi"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_replays_saved_request_headers_from_detail() {
+        use std::sync::Mutex;
+
+        struct HeaderEcho(Mutex<Vec<(String, String)>>);
+        #[async_trait::async_trait]
+        impl Transport for HeaderEcho {
+            async fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+                *self.0.lock().unwrap() = request.headers.clone();
+                let has_json = request
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("accept") && v == "application/json");
+                let body: &[u8] = if has_json {
+                    b"{\"exception\":\"Trace\"}"
+                } else {
+                    b"<html>404</html>"
+                };
+                Ok(response(500, &[], body))
+            }
+        }
+
+        let f = finding_detail(
+            "https://example.com/api/creed-debug-probe/1",
+            serde_json::json!({
+                "headers": [["Accept", "application/json"]],
+                "exploit": { "proof": { "kind": "body_contains", "marker": "\"exception\":\"" } }
+            }),
+        );
+        let transport = HeaderEcho(Mutex::new(Vec::new()));
+        let resolver = empty_resolver();
+        let outcome = evaluate(
+            &f,
+            &transport,
+            &resolver,
+            Duration::from_secs(2),
+            4096,
+            None,
+        )
+        .await;
         assert_eq!(outcome.verdict, Verdict::Verified);
     }
 }

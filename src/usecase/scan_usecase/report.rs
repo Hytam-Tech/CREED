@@ -29,7 +29,7 @@ impl ScanUseCase {
                     "  {}. [{}] {} | {} | {} ({})",
                     i + 1,
                     f.cred_type.bright_white().bold(),
-                    f.value.bright_green(),
+                    mask_for_log(&f.value).bright_green(),
                     f.source.cyan(),
                     f.url.bright_black(),
                     f.detail
@@ -40,5 +40,31 @@ impl ScanUseCase {
             "{}",
             "========================================".bright_green()
         );
+    }
+
+    pub async fn write_json_report(&self, path: &Path, stats: &ScanStats) -> std::io::Result<()> {
+        let findings = self.valid_findings.lock().await;
+        let masked: Vec<serde_json::Value> = findings
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "cred_type": f.cred_type,
+                    "value_masked": mask_for_log(&f.value),
+                    "source": f.source,
+                    "url": f.url,
+                    "detail": f.detail,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "tool_version": env!("CARGO_PKG_VERSION"),
+            "stats": stats,
+            "valid_findings": masked,
+        });
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+        fs::write(path, text)
     }
 }

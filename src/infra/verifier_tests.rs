@@ -244,3 +244,44 @@ fn supabase_ref_reads_jwt_payload() {
     );
     assert!(supabase_project_ref("not.a.jwt").is_none());
 }
+
+#[tokio::test]
+async fn postgres_verifier_blocks_loopback_and_private_hosts() {
+    let verifier = CredentialVerifier::new();
+    let res = verifier
+        .verify(
+            "PostgreSQL URI",
+            "postgresql://postgres:K9x!mP2qR7vL@127.0.0.1:5432/postgres",
+            &VerifyContext::default(),
+        )
+        .await;
+    match res {
+        VerificationStatus::Unverified(msg) => assert!(
+            msg.contains("blocked"),
+            "expected SSRF block message, got: {msg}"
+        ),
+        other => panic!("expected SSRF block (Unverified), got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn aws_temporary_key_without_session_token_stays_unverified_and_finds_json_secrets() {
+    let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYz9k3mQ2vR8";
+    let json_text = format!(r#"{{"secretAccessKey": "{secret}"}}"#);
+    assert_eq!(find_aws_secret(&json_text).as_deref(), Some(secret));
+
+    let yaml_text = "sessionToken: IQoJb3JpZ2luX2VjEC4aCXVzLWVhc3QtMQ==";
+    assert!(find_aws_session_token(yaml_text).is_some());
+
+    let verifier = CredentialVerifier::new();
+    let asia_key = format!("{}{}", "ASIA", "9X8M7P6Q5R4S3T2U");
+    let ctx = VerifyContext { text: &json_text };
+    let res = verifier.verify("AWS Access Key", &asia_key, &ctx).await;
+    match res {
+        VerificationStatus::Unverified(msg) => assert!(
+            msg.contains("AWS_SESSION_TOKEN"),
+            "expected session token requirement, got: {msg}"
+        ),
+        other => panic!("ASIA key without session token must not be marked invalid: {other:?}"),
+    }
+}

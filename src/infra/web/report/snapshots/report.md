@@ -2,7 +2,7 @@
 
 - Engagement: `eng-1`
 - Profile: `client`
-- Creed: `0.1.2`
+- Creed: `0.1.3`
 - Scope: `{"allow":[{"subdomain":"example.com"}],"deny":[],"allow_all":false}`
 
 ## Summary
@@ -17,13 +17,17 @@
 
 Hosts scanned: 1
 
+Report data gaps — 0 records without validation detail or rationale, 0 notes without a classification reason, 0 records without a last observation time, 0 unmatched instances and 0 repeated fingerprints.
+
+Counts include saved findings from earlier runs and hosts outside the current scope. Check Last seen before treating a finding as current.
+
 ## Host Status
 
-Coverage per host. `blocked` means a WAF/challenge stopped the scan, `needs-auth` means the root demanded credentials, `throttled` means the host rate-limited the scan, and `untestable` means every path answered one SPA shell — none of these is a clean result.
+Completed means the run finished. Partial means coverage was incomplete. Unknown means no recognized status was recorded. Finding counts are independent of coverage.
 
-| Host | Coverage | Findings |
-|---|---|---|
-| www.example.com | partial | 1 |
+| Host | Coverage | Findings | Current scope |
+|---|---|---|---|
+| www.example.com | unknown | 1 | included |
 
 ## Assets
 
@@ -33,9 +37,9 @@ Coverage per host. `blocked` means a WAF/challenge stopped the scan, `needs-auth
 
 ## Findings
 
-| Severity | Confidence | Type | Title | Host | URL | Instances | Validation | Detail |
-|---|---|---|---|---|---|---|---|---|
-| high | confirmed | OpenAI Key | OpenAI Key exposed in response body | www.example.com | https://www.example.com/ | 2 | LiveApi/Confirmed | sk-a...zzzz |
+| Severity | Confidence | Type | Title | Host | URL | Instances | Validation | Detail | Last seen |
+|---|---|---|---|---|---|---|---|---|---|
+| high | confirmed | OpenAI Key | OpenAI Key exposed in response body | www.example.com | https://www.example.com/ | 2 | LiveApi/Confirmed | sk-a...zzzz | 2026-12-08T00:00:00Z |
 
 ## Errors
 

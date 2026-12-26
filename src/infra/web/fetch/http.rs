@@ -26,8 +26,12 @@ pub trait ClientFactory: Send + Sync {
 
 impl HttpTransport {
     pub fn new(scope: Scope) -> Result<Self, FetchError> {
+        Self::with_proxy(scope, None)
+    }
+
+    pub fn with_proxy(scope: Scope, proxy_url: Option<&str>) -> Result<Self, FetchError> {
         Ok(Self {
-            client: std::sync::RwLock::new(build_client()?),
+            client: std::sync::RwLock::new(build_client(proxy_url)?),
             scope,
             rotator: None,
         })
@@ -46,11 +50,22 @@ impl HttpTransport {
     /// reach the true origin behind a CDN. `insecure` disables certificate
     /// verification, which an origin whose cert does not cover the hostname
     /// requires; without it a mismatch fails the target instead of the run.
+    #[cfg(test)]
     pub fn with_origin(
         scope: Scope,
         host: &str,
         addrs: &[std::net::SocketAddr],
         insecure: bool,
+    ) -> Result<Self, FetchError> {
+        Self::with_origin_and_proxy(scope, host, addrs, insecure, None)
+    }
+
+    pub fn with_origin_and_proxy(
+        scope: Scope,
+        host: &str,
+        addrs: &[std::net::SocketAddr],
+        insecure: bool,
+        proxy_url: Option<&str>,
     ) -> Result<Self, FetchError> {
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -59,6 +74,12 @@ impl HttpTransport {
             .resolve_to_addrs(host, addrs);
         if insecure {
             builder = builder.danger_accept_invalid_certs(true);
+        }
+        if let Some(url) = proxy_url {
+            let proxy = reqwest::Proxy::all(url).map_err(|error| {
+                FetchError::InvalidUrl(format!("invalid proxy '{url}': {error}"))
+            })?;
+            builder = builder.proxy(proxy);
         }
         Ok(Self {
             client: std::sync::RwLock::new(
@@ -93,11 +114,17 @@ impl HttpTransport {
     }
 }
 
-fn build_client() -> Result<reqwest::Client, FetchError> {
-    reqwest::Client::builder()
+fn build_client(proxy_url: Option<&str>) -> Result<reqwest::Client, FetchError> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(USER_AGENT)
-        .pool_max_idle_per_host(4)
+        .pool_max_idle_per_host(4);
+    if let Some(url) = proxy_url {
+        let proxy = reqwest::Proxy::all(url)
+            .map_err(|error| FetchError::InvalidUrl(format!("invalid proxy '{url}': {error}")))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
         .build()
         .map_err(|error| FetchError::Network(error.to_string()))
 }
@@ -168,6 +195,7 @@ impl HttpTransport {
         let started = Instant::now();
         let mut current =
             Url::parse(&request.url).map_err(|error| FetchError::InvalidUrl(error.to_string()))?;
+        let mut redirect_cookies: Vec<(String, String)> = Vec::new();
 
         if !matches!(current.scheme(), "http" | "https") {
             return Err(FetchError::InvalidUrl(format!(
@@ -209,6 +237,12 @@ impl HttpTransport {
                 .map(|value| value.to_string());
 
             if let Some(location) = location.filter(|_| (300..400).contains(&status)) {
+                redirect_cookies.extend(
+                    headers
+                        .iter()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                        .cloned(),
+                );
                 let next = current.join(&location).map_err(|error| {
                     FetchError::InvalidUrl(format!("bad redirect target: {}", error))
                 })?;
@@ -247,6 +281,8 @@ impl HttpTransport {
                 }
             }
 
+            let mut headers = headers;
+            headers.extend(redirect_cookies);
             return Ok(FetchResponse {
                 status,
                 final_url,
@@ -299,6 +335,10 @@ fn method(value: crate::domain::web::ports::HttpMethod) -> reqwest::Method {
     match value {
         crate::domain::web::ports::HttpMethod::Get => reqwest::Method::GET,
         crate::domain::web::ports::HttpMethod::Post => reqwest::Method::POST,
+        crate::domain::web::ports::HttpMethod::Put => reqwest::Method::PUT,
+        crate::domain::web::ports::HttpMethod::Patch => reqwest::Method::PATCH,
+        crate::domain::web::ports::HttpMethod::Delete => reqwest::Method::DELETE,
+        crate::domain::web::ports::HttpMethod::Options => reqwest::Method::OPTIONS,
         crate::domain::web::ports::HttpMethod::Trace => reqwest::Method::TRACE,
     }
 }

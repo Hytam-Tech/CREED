@@ -1,9 +1,213 @@
 use super::*;
 
 impl ScanUseCase {
+    /// Fast local scan for a single repository via shallow git clone (`--depth`),
+    /// avoiding per-blob GitHub REST API calls and rate-limit waits. Returns
+    /// `None` if cloning fails (e.g. private repo requiring token) so the caller
+    /// can fall back cleanly to the REST API path.
+    pub(super) async fn execute_repo_local(
+        &self,
+        repo_full_name: &str,
+        strict: bool,
+        history_limit: usize,
+    ) -> Option<ScanStats> {
+        if !is_valid_repo_name(repo_full_name) {
+            return None;
+        }
+        let started = Instant::now();
+        let mut stats = ScanStats::default();
+        if let Err(e) = fs::create_dir_all("loot") {
+            eprintln!("{} Failed to create loot/: {}", "[!]".red().bold(), e);
+            stats.fatal_errors += 1;
+            print_summary(&stats, started);
+            return Some(stats);
+        }
+
+        let clone_url = format!("https://github.com/{}.git", repo_full_name);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "creed_shallow_{}_{}_{}",
+            repo_full_name.replace('/', "_"),
+            std::process::id(),
+            unique
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let depth = history_limit.saturating_add(1).max(1).to_string();
+
+        let pb = ProgressBar::new_spinner();
+        pb.set_style(
+            ProgressStyle::default_spinner()
+                .template("{spinner:.green} {msg}")
+                .expect("valid spinner template"),
+        );
+        pb.set_message(format!("Shallow-cloning {}...", repo_full_name));
+        pb.enable_steady_tick(Duration::from_millis(100));
+
+        let clone_ok = matches!(
+            Command::new("git")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args([
+                    "clone",
+                    "--depth",
+                    &depth,
+                    "--quiet",
+                    "--",
+                    &clone_url,
+                    tmp_dir.to_string_lossy().as_ref(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status()
+                .await,
+            Ok(s) if s.success()
+        );
+        pb.finish_and_clear();
+        if !clone_ok {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return None;
+        }
+
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        collect_local_files(
+            &tmp_dir,
+            &tmp_dir,
+            self.include_docs,
+            &mut files,
+            &mut stats,
+        );
+        println!(
+            "{} Shallow clone ready: {} eligible file(s) ({} ignored).",
+            "[OK]".green().bold(),
+            files.len(),
+            stats.skipped_ignored
+        );
+
+        const MAX_LOCAL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+        for full_path in files {
+            let Ok(meta) = fs::symlink_metadata(&full_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || meta.len() > MAX_LOCAL_FILE_BYTES {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&full_path) else {
+                continue;
+            };
+            if bytes.iter().take(1024).any(|&b| b == 0) {
+                continue;
+            }
+            let Ok(content) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let rel = full_path
+                .strip_prefix(&tmp_dir)
+                .unwrap_or(&full_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let source_info = format!("{} ({})", repo_full_name, rel);
+            let html_url = format!("https://github.com/{}/blob/HEAD/{}", repo_full_name, rel);
+            let (_outcome, counts) = self
+                .process_creds(&content, &source_info, &html_url, strict)
+                .await;
+            stats.files_scanned += 1;
+            counts.apply(&mut stats);
+        }
+
+        if history_limit > 0 {
+            let limit_arg = history_limit.to_string();
+            if let Ok(output) = Command::new("git")
+                .args([
+                    "-C",
+                    tmp_dir.to_string_lossy().as_ref(),
+                    "log",
+                    "-n",
+                    &limit_arg,
+                    "-p",
+                    "--no-color",
+                    "--format=CREED_COMMIT:%H",
+                ])
+                .output()
+                .await
+                && output.status.success()
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut current_sha: Option<String> = None;
+                let mut current_diff = String::new();
+                for line in text.lines() {
+                    if let Some(sha) = line.strip_prefix("CREED_COMMIT:") {
+                        if let Some(prev) = current_sha.take() {
+                            self.scan_local_commit_diff(
+                                repo_full_name,
+                                &prev,
+                                &current_diff,
+                                strict,
+                                &mut stats,
+                            )
+                            .await;
+                            current_diff.clear();
+                        }
+                        current_sha = Some(sha.trim().to_string());
+                    } else if current_sha.is_some() {
+                        current_diff.push_str(line);
+                        current_diff.push('\n');
+                    }
+                }
+                if let Some(prev) = current_sha.take() {
+                    self.scan_local_commit_diff(
+                        repo_full_name,
+                        &prev,
+                        &current_diff,
+                        strict,
+                        &mut stats,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        print_summary(&stats, started);
+        Some(stats)
+    }
+
+    async fn scan_local_commit_diff(
+        &self,
+        repo_full_name: &str,
+        sha: &str,
+        diff: &str,
+        strict: bool,
+        stats: &mut ScanStats,
+    ) {
+        stats.commits_scanned += 1;
+        let short = short_sha(sha);
+        let url = commit_url(repo_full_name, sha);
+        for (file_path, cleaned_text) in filter_diff_by_path_with(diff, self.include_docs) {
+            let source_info = format!("{} (commit {} -> {})", repo_full_name, short, file_path);
+            let (_outcome, counts) = self
+                .process_creds(&cleaned_text, &source_info, &url, strict)
+                .await;
+            counts.apply(stats);
+        }
+    }
+
     pub async fn execute_repo_full_history(&self, repo_full_name: &str, strict: bool) -> ScanStats {
         let started = Instant::now();
         let mut stats = ScanStats::default();
+
+        if !is_valid_repo_name(repo_full_name) {
+            eprintln!(
+                "{} Invalid repository identifier '{}': expected 'owner/repo' with safe characters.",
+                "[!]".red().bold(),
+                repo_full_name
+            );
+            stats.fatal_errors += 1;
+            print_summary(&stats, started);
+            return stats;
+        }
 
         if let Err(e) = fs::create_dir_all("loot") {
             eprintln!("{} Failed to create loot/: {}", "[!]".red().bold(), e);
@@ -39,7 +243,7 @@ impl ScanUseCase {
 
         let clone_status = Command::new("git")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["clone", "--bare", "--quiet", &clone_url, &bare_dir])
+            .args(["clone", "--bare", "--quiet", "--", &clone_url, &bare_dir])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -212,8 +416,8 @@ impl ScanUseCase {
                     chunk_buf.clear();
 
                     let file_path = parse_diff_path(rest);
-                    current_file_skip =
-                        file_path.is_empty() || should_skip_path(Path::new(&file_path));
+                    current_file_skip = file_path.is_empty()
+                        || should_skip_path_with(Path::new(&file_path), self.include_docs);
                     current_file = Some(file_path);
                     in_hunk = false;
                     continue;
@@ -367,7 +571,7 @@ impl ScanUseCase {
         {
             let cache = self.sha_cache.lock().await;
             for item in matches {
-                if should_skip_path(Path::new(&item.file_path)) {
+                if should_skip_path_with(Path::new(&item.file_path), self.include_docs) {
                     stats.skipped_ignored += 1;
                     continue;
                 }
@@ -581,7 +785,9 @@ impl ScanUseCase {
                             let mut outcome = CredOutcome::default();
                             let mut counts = ProcCounts::default();
                             let short = short_sha(&commit.sha);
-                            for (file_path, cleaned_text) in filter_diff_by_path(&diff) {
+                            for (file_path, cleaned_text) in
+                                filter_diff_by_path_with(&diff, self.include_docs)
+                            {
                                 let source_info = format!(
                                     "{} (commit {} -> {})",
                                     commit.repo_full_name, short, file_path
@@ -644,5 +850,39 @@ impl ScanUseCase {
             append_sha_cache(CACHE_FILE, &new_cache_keys);
         }
         print_error_breakdown("History fetch error breakdown", &error_reasons);
+    }
+}
+
+fn collect_local_files(
+    root: &Path,
+    dir: &Path,
+    include_docs: bool,
+    out: &mut Vec<std::path::PathBuf>,
+    stats: &mut ScanStats,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            collect_local_files(root, &path, include_docs, out, stats);
+        } else if meta.is_file() {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            if should_skip_path_with(rel, include_docs) {
+                stats.skipped_ignored += 1;
+                continue;
+            }
+            out.push(path);
+        }
     }
 }

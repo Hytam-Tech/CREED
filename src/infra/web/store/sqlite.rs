@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::domain::web::checks::Calibration;
@@ -12,10 +14,108 @@ use crate::domain::web::target::{Host, Scheme, UrlRecord};
 use crate::domain::web::validation::ValidationResult;
 
 pub struct SqliteStore {
-    path: PathBuf,
+    conn: Arc<Mutex<Connection>>,
+    current_run: Arc<AtomicI64>,
+}
+
+#[derive(serde::Serialize)]
+pub struct ReportHistory {
+    pub scope_matches_database: bool,
+    pub missing_url_links: i64,
+    pub runs: Vec<RecordedRun>,
+}
+
+#[derive(serde::Serialize)]
+pub struct RecordedRun {
+    pub id: i64,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub findings: Option<u64>,
+    pub notes: Option<u64>,
+    pub fetched: Option<u64>,
+    pub requests: Option<u64>,
+    pub linked_findings: Option<u64>,
 }
 
 impl SqliteStore {
+    pub fn open_report(
+        path: &Path,
+        engagement: &Engagement,
+    ) -> Result<(Self, ReportHistory), StoreError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql)?;
+        conn.execute_batch("BEGIN").map_err(sql)?;
+        check_version(&conn)?;
+        let scope: String = conn
+            .query_row(
+                "SELECT scope_json FROM engagements WHERE id = ?1",
+                [&engagement.id],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        let scope_matches_database =
+            serde_json::from_str::<crate::domain::web::scope::Scope>(&scope)
+                .map_err(|e| StoreError::Sqlite(e.to_string()))?
+                == engagement.scope;
+        let missing_url_links = conn.query_row(
+            "SELECT COUNT(*) FROM findings f LEFT JOIN urls u ON u.id=f.url_id AND u.host_id=f.host_id
+             WHERE f.engagement_id=?1 AND u.id IS NULL AND coalesce(json_extract(f.detail_json,'$.check'),'') <> 'email'
+             AND (json_extract(f.detail_json,'$.url') LIKE 'https://%' OR json_extract(f.detail_json,'$.url') LIKE 'http://%')",
+            [&engagement.id], |row| row.get(0)).map_err(sql)?;
+        let has_finding_runs: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='finding_runs'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(sql)?
+            > 0;
+        let mut runs = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, started_at, finished_at, stats_json FROM runs WHERE engagement_id=?1 ORDER BY id DESC").map_err(sql)?;
+            let mut rows = stmt.query([&engagement.id]).map_err(sql)?;
+            while let Some(row) = rows.next().map_err(sql)? {
+                let raw: Option<String> = row.get(3).map_err(sql)?;
+                let stats: serde_json::Value = serde_json::from_str(raw.as_deref().unwrap_or("{}"))
+                    .map_err(|e| StoreError::Sqlite(format!("invalid run statistics: {e}")))?;
+                let id: i64 = row.get(0).map_err(sql)?;
+                let linked_findings = if has_finding_runs {
+                    Some(
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM finding_runs WHERE run_id = ?1",
+                            [id],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .map_err(sql)? as u64,
+                    )
+                } else {
+                    None
+                };
+                runs.push(RecordedRun {
+                    id,
+                    started_at: row.get(1).map_err(sql)?,
+                    finished_at: row.get(2).map_err(sql)?,
+                    findings: stats["findings"].as_u64(),
+                    notes: stats["notes"].as_u64(),
+                    fetched: stats["fetched"].as_u64(),
+                    requests: stats["requests"].as_u64(),
+                    linked_findings,
+                });
+            }
+        }
+        Ok((
+            Self {
+                conn: Arc::new(Mutex::new(conn)),
+                current_run: Arc::new(AtomicI64::new(0)),
+            },
+            ReportHistory {
+                scope_matches_database,
+                missing_url_links,
+                runs,
+            },
+        ))
+    }
+
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let path = path.into();
         if let Some(parent) = path
@@ -25,18 +125,27 @@ impl SqliteStore {
             std::fs::create_dir_all(parent)
                 .map_err(|error| StoreError::Sqlite(error.to_string()))?;
         }
-        let conn = open_conn(&path)?;
-        conn.execute_batch(include_str!("schema.sql"))
+        let mut conn = open_conn(&path)?;
+        check_version(&conn)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
             .map_err(sql)?;
-        migrate(&conn)?;
-        Ok(Self { path })
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        tx.execute_batch(include_str!("schema.sql")).map_err(sql)?;
+        migrate(&tx)?;
+        tx.commit().map_err(sql)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            current_run: Arc::new(AtomicI64::new(0)),
+        })
     }
 }
 
 #[async_trait]
 impl FindingsStore for SqliteStore {
     async fn ensure_engagement(&self, engagement: &Engagement) -> Result<(), StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let id = engagement.id.clone();
         let client = engagement.client.clone();
         let profile = engagement.profile.as_str().to_string();
@@ -61,7 +170,7 @@ impl FindingsStore for SqliteStore {
     }
 
     async fn save_host(&self, engagement_id: &str, host: &Host) -> Result<(), StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
         let hostname = host.hostname.clone();
         let ip = host.ip.clone();
@@ -89,7 +198,7 @@ impl FindingsStore for SqliteStore {
     }
 
     async fn save_url(&self, engagement_id: &str, url: &UrlRecord) -> Result<(), StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
         let hostname = url.hostname.clone();
         let record = url.clone();
@@ -131,8 +240,9 @@ impl FindingsStore for SqliteStore {
     }
 
     async fn save_finding(&self, finding: &Finding) -> Result<(), StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let finding = finding.clone();
+        let run_id = self.current_run.load(Ordering::SeqCst);
 
         with_conn(path, move |conn| {
             let host_id: i64 = conn
@@ -217,17 +327,27 @@ impl FindingsStore for SqliteStore {
                 ],
             )
             .map_err(sql)?;
+            if run_id > 0 {
+                conn.execute(
+                    "INSERT INTO finding_runs (finding_id, run_id, first_seen, last_seen)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(finding_id, run_id) DO UPDATE SET
+                       last_seen = excluded.last_seen",
+                    params![finding_id, run_id, finding.first_seen, finding.last_seen],
+                )
+                .map_err(sql)?;
+            }
             Ok(())
         })
         .await
     }
 
     async fn start_run(&self, engagement_id: &str) -> Result<i64, StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
         let started_at = now_iso();
 
-        with_conn(path, move |conn| {
+        let run_id = with_conn(path, move |conn| {
             conn.execute(
                 "INSERT INTO runs (engagement_id, started_at) VALUES (?1, ?2)",
                 params![engagement_id, started_at],
@@ -235,15 +355,17 @@ impl FindingsStore for SqliteStore {
             .map_err(sql)?;
             Ok(conn.last_insert_rowid())
         })
-        .await
+        .await?;
+        self.current_run.store(run_id, Ordering::SeqCst);
+        Ok(run_id)
     }
 
     async fn finish_run(&self, run_id: i64, stats_json: &str) -> Result<(), StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let stats_json = stats_json.to_string();
         let finished_at = now_iso();
 
-        with_conn(path, move |conn| {
+        let result = with_conn(path, move |conn| {
             conn.execute(
                 "UPDATE runs SET finished_at = ?1, stats_json = ?2 WHERE id = ?3",
                 params![finished_at, stats_json, run_id],
@@ -251,11 +373,15 @@ impl FindingsStore for SqliteStore {
             .map_err(sql)?;
             Ok(())
         })
-        .await
+        .await;
+        if self.current_run.load(Ordering::SeqCst) == run_id {
+            self.current_run.store(0, Ordering::SeqCst);
+        }
+        result
     }
 
     async fn load_hosts(&self, engagement_id: &str) -> Result<Vec<Host>, StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
 
         with_conn(path, move |conn| {
@@ -288,7 +414,7 @@ impl FindingsStore for SqliteStore {
     }
 
     async fn load_findings(&self, engagement_id: &str) -> Result<Vec<Finding>, StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
 
         with_conn(path, move |conn| {
@@ -299,7 +425,7 @@ impl FindingsStore for SqliteStore {
                             f.validation_json, f.first_seen, f.last_seen
                      FROM findings f
                      JOIN hosts h ON h.id = f.host_id
-                     LEFT JOIN urls u ON u.id = f.url_id
+                     LEFT JOIN urls u ON u.id = f.url_id AND u.host_id = f.host_id
                      WHERE f.engagement_id = ?1
                      ORDER BY f.first_seen DESC",
                 )
@@ -337,7 +463,7 @@ impl FindingsStore for SqliteStore {
         &self,
         engagement_id: &str,
     ) -> Result<Vec<crate::domain::web::finding::FindingInstance>, StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
 
         with_conn(path, move |conn| {
@@ -370,7 +496,7 @@ impl FindingsStore for SqliteStore {
     }
 
     async fn latest_stats(&self, engagement_id: &str) -> Result<Option<String>, StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
 
         with_conn(path, move |conn| {
@@ -392,7 +518,7 @@ impl FindingsStore for SqliteStore {
         engagement_id: &str,
         hostname: &str,
     ) -> Result<Option<Calibration>, StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
         let hostname = hostname.to_string();
 
@@ -438,7 +564,7 @@ impl FindingsStore for SqliteStore {
         engagement_id: &str,
         calibration: &Calibration,
     ) -> Result<(), StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
         let value = calibration.clone();
 
@@ -490,7 +616,7 @@ impl FindingsStore for SqliteStore {
         engagement_id: &str,
         hostname: &str,
     ) -> Result<Option<String>, StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
         let hostname = hostname.to_string();
 
@@ -510,7 +636,7 @@ impl FindingsStore for SqliteStore {
         &self,
         engagement_id: &str,
     ) -> Result<Vec<(String, String)>, StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
 
         with_conn(path, move |conn| {
@@ -540,7 +666,7 @@ impl FindingsStore for SqliteStore {
         hostname: &str,
         status: &str,
     ) -> Result<(), StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
         let hostname = hostname.to_string();
         let status = status.to_string();
@@ -569,7 +695,7 @@ impl FindingsStore for SqliteStore {
         cooldown_seconds: i64,
         max_attempts: u32,
     ) -> Result<Vec<String>, StoreError> {
-        let path = self.path.clone();
+        let path = Arc::clone(&self.conn);
         let engagement_id = engagement_id.to_string();
         let cutoff = (time::OffsetDateTime::now_utc() - time::Duration::seconds(cooldown_seconds))
             .format(&time::format_description::well_known::Rfc3339)
@@ -673,9 +799,9 @@ fn open_conn(path: &Path) -> Result<Connection, StoreError> {
 
 /// Bumped whenever a migration step below changes the on-disk schema. A database
 /// written by a newer build is refused rather than silently misread.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
-fn migrate(conn: &Connection) -> Result<(), StoreError> {
+fn check_version(conn: &Connection) -> Result<i64, StoreError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(sql)?;
@@ -685,9 +811,25 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
             "database schema version {version} is newer than this build ({SCHEMA_VERSION})"
         )));
     }
-    if version == SCHEMA_VERSION {
+    Ok(version)
+}
+
+fn migrate(conn: &Connection) -> Result<(), StoreError> {
+    if check_version(conn)? == SCHEMA_VERSION {
         return Ok(());
     }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS finding_runs (
+           finding_id INTEGER NOT NULL,
+           run_id INTEGER NOT NULL,
+           first_seen TEXT NOT NULL,
+           last_seen TEXT NOT NULL,
+           PRIMARY KEY (finding_id, run_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_finding_runs_run ON finding_runs(run_id);",
+    )
+    .map_err(sql)?;
 
     let mut statement = conn
         .prepare("PRAGMA table_info(calibration)")
@@ -728,14 +870,16 @@ fn sql(error: rusqlite::Error) -> StoreError {
     StoreError::Sqlite(error.to_string())
 }
 
-async fn with_conn<T, F>(path: PathBuf, work: F) -> Result<T, StoreError>
+async fn with_conn<T, F>(conn: Arc<Mutex<Connection>>, work: F) -> Result<T, StoreError>
 where
     T: Send + 'static,
     F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
-        let conn = open_conn(&path)?;
-        work(&conn)
+        let guard = conn
+            .lock()
+            .map_err(|_| StoreError::Sqlite("database mutex poisoned".to_string()))?;
+        work(&guard)
     })
     .await
     .map_err(|error| StoreError::Join(error.to_string()))?

@@ -73,6 +73,7 @@ impl ExposureCheck for DebugExposeCheck {
                             "check": "debug-expose",
                             "status": response.status,
                             "marker": marker,
+                            "headers": [["Accept", "application/json"]],
                         }),
                         validation: Some(ValidationResult::confirmed(
                             ValidationMethod::Structural,
@@ -119,21 +120,33 @@ impl ExposureCheck for DebugExposeCheck {
             }
             let body = String::from_utf8_lossy(&response.body).to_ascii_lowercase();
             let can_execute = body.contains("\"can_execute_commands\":true");
+            const DEV_MARKERS: &[&str] = &[
+                "can_execute_commands",
+                "ignition",
+                "telescope",
+                "horizon",
+                "phpinfo()",
+            ];
+            let matched_marker = DEV_MARKERS
+                .iter()
+                .copied()
+                .find(|marker| body.contains(*marker));
             // Only the health-check endpoint is unambiguous on its own; the
             // others need a marker so a SPA catch-all returning 200 is ignored.
-            let exposed = *path == "/_ignition/health-check"
-                || [
-                    "ignition",
-                    "telescope",
-                    "horizon",
-                    "phpinfo()",
-                    "can_execute_commands",
-                ]
-                .iter()
-                .any(|m| body.contains(m));
-            if !exposed {
+            if *path != "/_ignition/health-check" && matched_marker.is_none() {
                 continue;
             }
+            let proof = match matched_marker {
+                Some(marker) => Proof::BodyContains {
+                    marker: marker.to_string(),
+                },
+                None if serde_json::from_slice::<serde_json::Value>(&response.body).is_ok() => {
+                    Proof::JsonBody
+                }
+                None => Proof::StatusIs {
+                    status: response.status,
+                },
+            };
             let severity = if can_execute {
                 Severity::Critical
             } else if *path == "/_ignition/health-check" {
@@ -152,6 +165,7 @@ impl ExposureCheck for DebugExposeCheck {
                         "check": "debug-expose",
                         "path": path,
                         "can_execute_commands": can_execute,
+                        "marker": matched_marker,
                     }),
                     validation: Some(ValidationResult::confirmed(
                         ValidationMethod::Structural,
@@ -161,9 +175,7 @@ impl ExposureCheck for DebugExposeCheck {
                 .with_exploit(
                     Exploit::new(
                         "Ignition < 2.5.2 is unauthenticated RCE (CVE-2021-3129); a reachable dev endpoint on prod is a direct takeover surface",
-                        Proof::StatusIs {
-                            status: response.status,
-                        },
+                        proof,
                     )
                     .curl(format!("curl -s '{url}'")),
                 ),

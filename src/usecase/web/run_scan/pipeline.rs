@@ -8,6 +8,9 @@ pub(super) async fn scan_target(
 ) -> TargetOutcome {
     let mut stats = ScanStats::default();
     stats.targets += 1;
+    let deadline = config
+        .max_time
+        .map(|limit| std::time::Instant::now() + limit);
     phase.set("resolve");
 
     if config.resume {
@@ -36,13 +39,11 @@ pub(super) async fn scan_target(
     };
     stats.resolved += 1;
 
-    if config.checks
-        && is_wildcard(deps.resolver.as_ref(), &target.host, resolved.ip.as_deref()).await
-    {
-        stats.skipped += 1;
-        record_status(deps, config, &target.host, "wildcard", &mut stats).await;
-        return TargetOutcome { stats };
-    }
+    let wildcard_probe = if config.checks {
+        wildcard_probe_host(deps.resolver.as_ref(), &target.host, resolved.ip.as_deref()).await
+    } else {
+        None
+    };
 
     let host = Host {
         hostname: target.host.clone(),
@@ -158,12 +159,30 @@ pub(super) async fn scan_target(
         return TargetOutcome { stats };
     }
 
-    // A credential wall or a throttle page is not the app. A 401/403 carries a
-    // `WWW-Authenticate`/wall body and a 429 is the limiter talking; reporting
-    // their own headers as the site's misconfigurations is the false positive
-    // this tool exists to avoid. Any other non-2xx root (404, 500, ...) is still
-    // a real server with real headers and a crawlable body, so it is tested.
-    if config.checks && matches!(response.status, 401 | 403 | 429) {
+    if let Some(probe_host) = &wildcard_probe
+        && confirms_wildcard_http(
+            deps.transport.as_ref(),
+            target.scheme,
+            target.port,
+            probe_host,
+            &response,
+            config.timeout,
+            config.max_body,
+        )
+        .await
+    {
+        stats.skipped += 1;
+        record_status(deps, config, &target.host, "wildcard", &mut stats).await;
+        return TargetOutcome { stats };
+    }
+
+    // A 401 credential wall or 429 rate-limiter at the door is not the app:
+    // skip the host to avoid emitting wall headers as site misconfigurations.
+    // An origin 403 on `/` (without a WAF block) is common on API gateways and
+    // reverse proxies — skip root-only header/cookie checks, but continue
+    // probing non-root exposures (`PathCheck`, `AdminExposeCheck`, `Debug`,
+    // `Takeover`, `--deep`, `--cloud`).
+    if config.checks && matches!(response.status, 401 | 429) {
         let status = if response.status == 429 {
             "throttled"
         } else {
@@ -173,7 +192,15 @@ pub(super) async fn scan_target(
         record_status(deps, config, &target.host, status, &mut stats).await;
         return TargetOutcome { stats };
     }
-    record_status(deps, config, &target.host, "done", &mut stats).await;
+    let root_forbidden = config.checks && response.status == 403;
+    record_status(
+        deps,
+        config,
+        &target.host,
+        if root_forbidden { "partial" } else { "done" },
+        &mut stats,
+    )
+    .await;
 
     phase.set("probe");
     record_secrets(
@@ -189,6 +216,7 @@ pub(super) async fn scan_target(
     .await;
 
     let mut js_points: Vec<crate::domain::web::checks::InjectionPoint> = Vec::new();
+    let mut bundle_origins: Vec<String> = Vec::new();
     if config.checks {
         for script_url in crate::usecase::web::js::script_urls(&text, &record.url) {
             let request = FetchRequest {
@@ -218,6 +246,10 @@ pub(super) async fn scan_target(
                     &mut stats,
                 )
                 .await;
+                bundle_origins.extend(crate::usecase::web::js::embedded_origins(
+                    &javascript,
+                    &record.url,
+                ));
             }
             if script_url.ends_with(".js") {
                 probe_source_map(deps, config, &target.host, &script_url, &mut stats).await;
@@ -263,16 +295,95 @@ pub(super) async fn scan_target(
             }
         }
     }
-    let pages = crawl(
+    let (pages, crawled_origins) = crawl(
         deps,
         config,
         &target.host,
         &record.url,
         &text,
         &mut injection_points,
+        deadline,
         &mut stats,
     )
     .await;
+    if config.checks && !root_forbidden {
+        let csp = header_value(&response.headers, "content-security-policy").unwrap_or_default();
+        let mut candidates: Vec<(String, &'static str)> =
+            crate::usecase::web::js::csp_connect_origins(&csp, &record.url)
+                .into_iter()
+                .map(|origin| (origin, "csp-connect-src"))
+                .collect();
+        candidates.extend(
+            crate::usecase::web::js::embedded_origins(&text, &record.url)
+                .into_iter()
+                .map(|origin| (origin, "html")),
+        );
+        candidates.extend(
+            bundle_origins
+                .into_iter()
+                .map(|origin| (origin, "javascript")),
+        );
+        candidates.extend(
+            crawled_origins
+                .into_iter()
+                .map(|origin| (origin, "crawled-page")),
+        );
+        probe_discovered_origins(
+            deps,
+            config,
+            &record.url,
+            resolved.ip.as_deref(),
+            &candidates,
+            &mut stats,
+        )
+        .await;
+    }
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        stats.record_error(format!(
+            "{}: scan time limit reached; results are partial",
+            target.host
+        ));
+        record_status(deps, config, &target.host, "partial", &mut stats).await;
+    }
+
+    // Seed injection points from OpenAPI/Swagger documents when present so
+    // JSON/XML API endpoints (including XxeCheck) receive real structured bodies.
+    if config.checks {
+        let origin = record
+            .url
+            .split_once("://")
+            .map(|(scheme, rest)| format!("{scheme}://{}", rest.split('/').next().unwrap_or(rest)))
+            .unwrap_or_else(|| record.url.clone());
+        for spec_path in ["/openapi.json", "/v3/api-docs"] {
+            let spec_url = format!("{origin}{spec_path}");
+            let req = FetchRequest {
+                method: crate::domain::web::ports::HttpMethod::Get,
+                body: None,
+                url: spec_url,
+                timeout: config.timeout,
+                max_body: config.max_body,
+                headers: config.auth.headers().to_vec(),
+            };
+            if let Ok(spec_resp) = deps.transport.fetch(&req).await
+                && spec_resp.status == 200
+            {
+                for point in
+                    crate::usecase::web::js::openapi_injection_points(&spec_resp.body, &record.url)
+                {
+                    if injection_points.len() >= 96 {
+                        break;
+                    }
+                    if !injection_points.iter().any(|seen| {
+                        seen.url == point.url
+                            && seen.param == point.param
+                            && seen.method == point.method
+                    }) {
+                        injection_points.push(point);
+                    }
+                }
+            }
+        }
+    }
 
     // API routes from bundles come last: page-derived form/link parameters are
     // the surer signal, so they claim the shared cap first.
@@ -379,72 +490,106 @@ pub(super) async fn scan_target(
         let mut confirmed_urls: HashSet<String> = HashSet::new();
 
         if config.checks {
-            let active_injection = config.intrusive || config.auth.is_empty();
-            let mut checks: Vec<Box<dyn ExposureCheck>> = vec![
-                Box::new(PathCheck::default_checks()),
-                Box::new(HeaderCheck),
-                Box::new(CookieCheck),
-                Box::new(CookieSignatureCheck),
-                Box::new(OpenRedirectCheck),
-                Box::new(AdminExposeCheck),
-                Box::new(DebugExposeCheck),
-                Box::new(AuthDiffCheck),
-                Box::new(JwtAlgNoneCheck),
-                Box::new(crate::usecase::web::takeover::TakeoverCheck),
+            let active_injection = !root_forbidden && (config.intrusive || config.auth.is_empty());
+            let mut named_checks: Vec<(&str, Box<dyn ExposureCheck>)> = vec![
+                ("path", Box::new(PathCheck::default_checks())),
+                ("admin", Box::new(AdminExposeCheck)),
+                ("debug", Box::new(DebugExposeCheck)),
+                (
+                    "takeover",
+                    Box::new(crate::usecase::web::takeover::TakeoverCheck),
+                ),
             ];
-            if active_injection {
-                checks.push(Box::new(ReflectedXssCheck));
-                checks.push(Box::new(SqlInjectionCheck));
-                checks.push(Box::new(SsrfCheck));
-                checks.push(Box::new(SstiCheck));
-                checks.push(Box::new(XxeCheck));
+            if !root_forbidden {
+                named_checks.push(("headers", Box::new(HeaderCheck)));
+                named_checks.push(("cookies", Box::new(CookieCheck)));
+                named_checks.push(("cookie-sig", Box::new(CookieSignatureCheck)));
+                named_checks.push(("redirect", Box::new(OpenRedirectCheck)));
+                named_checks.push(("authdiff", Box::new(AuthDiffCheck)));
+                named_checks.push(("jwt", Box::new(JwtAlgNoneCheck)));
             }
-            for check in checks {
-                for candidate in check.run(&context, deps.transport.as_ref()).await {
-                    if weaker_duplicate(&confirmed_urls, &candidate) {
-                        continue;
+            if active_injection {
+                named_checks.push(("xss", Box::new(ReflectedXssCheck)));
+                named_checks.push(("sqli", Box::new(SqlInjectionCheck)));
+                named_checks.push(("ssrf", Box::new(SsrfCheck)));
+                named_checks.push(("ssti", Box::new(SstiCheck)));
+                named_checks.push(("xxe", Box::new(XxeCheck)));
+                named_checks.push(("lfi", Box::new(LfiCheck)));
+            }
+            let enabled_checks: Vec<Box<dyn ExposureCheck>> = named_checks
+                .into_iter()
+                .filter(|(name, _)| config.check_enabled(name))
+                .map(|(_, check)| check)
+                .collect();
+            let mut all_candidates: Vec<crate::domain::web::checks::CheckFinding> =
+                futures::stream::iter(enabled_checks)
+                    .map(|check| {
+                        let ctx = &context;
+                        let transport = deps.transport.as_ref();
+                        async move { check.run(ctx, transport).await }
+                    })
+                    .buffer_unordered(4)
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .collect();
+            // Process Confirmed findings before Likely/Candidate so weaker_duplicate
+            // stays deterministic regardless of task completion order.
+            all_candidates.sort_by_key(|c| match c.confidence {
+                Confidence::Confirmed => 0u8,
+                Confidence::Likely => 1u8,
+                Confidence::Candidate => 2u8,
+            });
+            for candidate in all_candidates {
+                if weaker_duplicate(&confirmed_urls, &candidate) {
+                    continue;
+                }
+                let finding = finding_from_check(&config.engagement.id, &target.host, &candidate);
+                match deps.store.save_finding(&finding).await {
+                    Ok(()) => {
+                        if candidate.confidence == Confidence::Confirmed {
+                            confirmed_urls.insert(dedupe_key(&candidate.url));
+                        }
+                        stats.count_saved(&finding);
                     }
-                    let finding =
-                        finding_from_check(&config.engagement.id, &target.host, &candidate);
+                    Err(error) => stats
+                        .record_error(format!("store check {}: {}", finding.fingerprint, error)),
+                }
+            }
+
+            if config.check_enabled("email") {
+                for finding in crate::usecase::web::email::email_posture(
+                    deps.resolver.as_ref(),
+                    &config.engagement.id,
+                    &target.host,
+                )
+                .await
+                {
                     match deps.store.save_finding(&finding).await {
                         Ok(()) => {
-                            if candidate.confidence == Confidence::Confirmed {
-                                confirmed_urls.insert(dedupe_key(&candidate.url));
-                            }
                             stats.count_saved(&finding);
                         }
                         Err(error) => stats.record_error(format!(
-                            "store check {}: {}",
+                            "store email {}: {}",
                             finding.fingerprint, error
                         )),
                     }
                 }
             }
-
-            for finding in crate::usecase::web::email::email_posture(
-                deps.resolver.as_ref(),
-                &config.engagement.id,
-                &target.host,
-            )
-            .await
-            {
-                match deps.store.save_finding(&finding).await {
-                    Ok(()) => {
-                        stats.count_saved(&finding);
-                    }
-                    Err(error) => stats
-                        .record_error(format!("store email {}: {}", finding.fingerprint, error)),
-                }
-            }
         }
 
         if config.deep {
-            for candidate in crate::usecase::web::deep::brute(
-                deps.transport.as_ref(),
-                &context,
-                &crate::usecase::web::deep::deep_paths(),
-            )
-            .await
+            let deep_list: Vec<String> = match &config.wordlist {
+                Some(custom) => custom.clone(),
+                None => crate::usecase::web::deep::deep_paths()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            };
+            for candidate in
+                crate::usecase::web::deep::brute(deps.transport.as_ref(), &context, &deep_list)
+                    .await
             {
                 if weaker_duplicate(&confirmed_urls, &candidate) {
                     continue;
@@ -463,13 +608,13 @@ pub(super) async fn scan_target(
                 }
             }
 
+            let ports = config
+                .ports
+                .clone()
+                .unwrap_or_else(crate::usecase::web::deep::deep_ports);
             let open = deps
                 .port_scan
-                .open_ports(
-                    &target.host,
-                    &crate::usecase::web::deep::deep_ports(),
-                    config.timeout,
-                )
+                .open_ports(&target.host, &ports, config.timeout)
                 .await;
             if !open.is_empty() {
                 let now = now_iso();
@@ -650,6 +795,7 @@ pub(super) async fn scan_target(
     TargetOutcome { stats }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn crawl(
     deps: &ScanDeps,
     config: &ScanConfig,
@@ -657,24 +803,70 @@ async fn crawl(
     root_url: &str,
     root_html: &str,
     injection_points: &mut Vec<crate::domain::web::checks::InjectionPoint>,
+    deadline: Option<std::time::Instant>,
     stats: &mut ScanStats,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let mut pages = vec![root_url.to_string()];
+    let mut origins: Vec<String> = Vec::new();
     if config.depth == 0 || config.max_pages == 0 {
-        return pages;
+        return (pages, origins);
     }
+    let mut scripted = 0usize;
 
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     visited.insert(normalize_crawl_url(root_url));
     let mut queue: VecDeque<(String, usize)> =
         crate::usecase::web::js::link_urls(root_html, root_url)
             .into_iter()
+            .filter(|url| !config.is_excluded_path(url))
             .map(|url| (url, 1))
             .collect();
+
+    // Seed crawl with same-origin paths from robots.txt and sitemap.xml when
+    // exposure checks are active, so unlinked routes still enter the crawl.
+    if config.checks {
+        let origin = root_url
+            .split_once("://")
+            .map(|(scheme, rest)| format!("{scheme}://{}", rest.split('/').next().unwrap_or(rest)))
+            .unwrap_or_else(|| root_url.to_string());
+        for (seed_path, is_sitemap) in [("/robots.txt", false), ("/sitemap.xml", true)] {
+            let req = FetchRequest {
+                method: crate::domain::web::ports::HttpMethod::Get,
+                body: None,
+                url: format!("{origin}{seed_path}"),
+                timeout: config.timeout,
+                max_body: config.max_body,
+                headers: config.auth.headers().to_vec(),
+            };
+            if let Ok(resp) = deps.transport.fetch(&req).await
+                && resp.status == 200
+            {
+                let body = String::from_utf8_lossy(&resp.body);
+                let seeded = if is_sitemap {
+                    crate::usecase::web::js::sitemap_urls(&body, root_url)
+                } else {
+                    crate::usecase::web::js::robots_paths(&body, root_url)
+                };
+                for url in seeded {
+                    if !config.is_excluded_path(&url)
+                        && !visited.contains(&normalize_crawl_url(&url))
+                    {
+                        queue.push_back((url, 1));
+                    }
+                }
+            }
+        }
+    }
 
     while let Some((url, depth)) = queue.pop_front() {
         if stats.crawled >= config.max_pages {
             break;
+        }
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            break;
+        }
+        if config.is_excluded_path(&url) {
+            continue;
         }
         let key = normalize_crawl_url(&url);
         if !visited.insert(key) {
@@ -733,6 +925,46 @@ async fn crawl(
                 injection_points.push(point);
             }
         }
+        if config.checks {
+            for origin in crate::usecase::web::js::embedded_origins(&text, &record.url) {
+                if !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+            if let Some(csp) = header_value(&response.headers, "content-security-policy") {
+                for origin in crate::usecase::web::js::csp_connect_origins(&csp, &record.url) {
+                    if !origins.contains(&origin) {
+                        origins.push(origin);
+                    }
+                }
+            }
+            for script_url in crate::usecase::web::js::script_urls(&text, &record.url) {
+                if scripted >= 64 {
+                    break;
+                }
+                scripted += 1;
+                let script_request = FetchRequest {
+                    method: crate::domain::web::ports::HttpMethod::Get,
+                    body: None,
+                    url: script_url,
+                    timeout: config.timeout,
+                    max_body: config.max_body,
+                    headers: config.auth.headers().to_vec(),
+                };
+                if let Ok(script) = deps.transport.fetch(&script_request).await
+                    && script.status == 200
+                {
+                    let javascript = String::from_utf8_lossy(&script.body);
+                    for origin in
+                        crate::usecase::web::js::embedded_origins(&javascript, &record.url)
+                    {
+                        if !origins.contains(&origin) {
+                            origins.push(origin);
+                        }
+                    }
+                }
+            }
+        }
 
         if depth < config.depth {
             for link in crate::usecase::web::js::link_urls(&text, &record.url) {
@@ -742,5 +974,5 @@ async fn crawl(
             }
         }
     }
-    pages
+    (pages, origins)
 }

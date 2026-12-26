@@ -12,17 +12,21 @@ use tokio::sync::Mutex;
 
 const PER_PAGE: usize = 100;
 const MAX_SEARCH_PAGES: usize = 10;
+const MAX_ORG_PAGES: usize = 10;
 const MAX_FETCH_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RATE_LIMIT_SLEEP_SECS: u64 = 60;
 const CORE_REQUESTS_PER_SEC_PER_TOKEN: f64 = 1.2;
+/// GitHub Code Search allows 10 req/min/token (~0.166 req/s). Pace at 0.15
+/// req/s/token so sweeps do not trip secondary rate limits on every query.
+const SEARCH_REQUESTS_PER_SEC_PER_TOKEN: f64 = 0.15;
 struct Pacer {
     min_interval: Duration,
     next_allowed: Mutex<Instant>,
 }
 
 impl Pacer {
-    fn new(tokens: usize) -> Self {
-        let rate = CORE_REQUESTS_PER_SEC_PER_TOKEN * tokens.max(1) as f64;
+    fn new(tokens: usize, rps_per_token: f64) -> Self {
+        let rate = rps_per_token * tokens.max(1) as f64;
         let min_interval = Duration::from_secs_f64(1.0 / rate);
         Self {
             min_interval,
@@ -47,6 +51,7 @@ pub struct GithubApi {
     user_agents: Vec<String>,
     token_cursor: AtomicUsize,
     pacer: Pacer,
+    search_pacer: Pacer,
 }
 
 impl GithubApi {
@@ -58,6 +63,7 @@ impl GithubApi {
         ];
 
         let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -65,7 +71,8 @@ impl GithubApi {
 
         let dead_tokens = (0..tokens.len()).map(|_| AtomicBool::new(false)).collect();
 
-        let pacer = Pacer::new(tokens.len());
+        let pacer = Pacer::new(tokens.len(), CORE_REQUESTS_PER_SEC_PER_TOKEN);
+        let search_pacer = Pacer::new(tokens.len(), SEARCH_REQUESTS_PER_SEC_PER_TOKEN);
 
         Self {
             client,
@@ -74,6 +81,7 @@ impl GithubApi {
             user_agents: uas.into_iter().map(String::from).collect(),
             token_cursor: AtomicUsize::new(0),
             pacer,
+            search_pacer,
         }
     }
 
@@ -89,12 +97,29 @@ impl GithubApi {
         url: &str,
         accept: &str,
     ) -> Result<reqwest::Response, FetchError> {
+        self.get_with_pacer(url, accept, &self.pacer).await
+    }
+
+    async fn get_search_with_rotation(
+        &self,
+        url: &str,
+        accept: &str,
+    ) -> Result<reqwest::Response, FetchError> {
+        self.get_with_pacer(url, accept, &self.search_pacer).await
+    }
+
+    async fn get_with_pacer(
+        &self,
+        url: &str,
+        accept: &str,
+        pacer: &Pacer,
+    ) -> Result<reqwest::Response, FetchError> {
         let total = self.tokens.len();
         if total == 0 {
             return Err(FetchError::NoTokens);
         }
 
-        self.pacer.acquire().await;
+        pacer.acquire().await;
         let start_idx = self.token_cursor.fetch_add(1, Ordering::Relaxed) % total;
         let mut last_err: Option<FetchError> = None;
         let mut saw_alive = false;
@@ -305,7 +330,7 @@ impl ScanRepository for GithubApi {
             );
 
             let res = match self
-                .get_with_rotation(&url, "application/vnd.github+json")
+                .get_search_with_rotation(&url, "application/vnd.github+json")
                 .await
             {
                 Ok(r) => r,
@@ -349,38 +374,61 @@ impl ScanRepository for GithubApi {
 
     async fn fetch_org_repos(&self, org_or_user: &str) -> Result<Vec<String>, FetchError> {
         let encoded = urlencoding::encode(org_or_user.trim());
-        let org_url = format!(
-            "https://api.github.com/orgs/{}/repos?per_page=100&sort=updated&type=public",
-            encoded
-        );
+        let mut is_user = false;
+        let mut repos = Vec::new();
+        let mut seen = HashSet::new();
 
-        let res = match self
-            .get_with_rotation(&org_url, "application/vnd.github+json")
-            .await
-        {
-            Ok(r) => r,
-            Err(FetchError::Http { status: 404, .. }) => {
-                let user_url = format!(
-                    "https://api.github.com/users/{}/repos?per_page=100&sort=updated&type=owner",
-                    encoded
-                );
-                self.get_with_rotation(&user_url, "application/vnd.github+json")
-                    .await?
+        for page in 1..=MAX_ORG_PAGES {
+            let url = if is_user {
+                format!(
+                    "https://api.github.com/users/{}/repos?per_page=100&sort=updated&type=owner&page={}",
+                    encoded, page
+                )
+            } else {
+                format!(
+                    "https://api.github.com/orgs/{}/repos?per_page=100&sort=updated&type=public&page={}",
+                    encoded, page
+                )
+            };
+
+            let res = match self
+                .get_with_rotation(&url, "application/vnd.github+json")
+                .await
+            {
+                Ok(r) => r,
+                Err(FetchError::Http { status: 404, .. }) if page == 1 && !is_user => {
+                    is_user = true;
+                    let user_url = format!(
+                        "https://api.github.com/users/{}/repos?per_page=100&sort=updated&type=owner&page=1",
+                        encoded
+                    );
+                    self.get_with_rotation(&user_url, "application/vnd.github+json")
+                        .await?
+                }
+                Err(_e) if page > 1 && !repos.is_empty() => break,
+                Err(e) => return Err(e),
+            };
+
+            let json: serde_json::Value = res
+                .json()
+                .await
+                .map_err(|e| FetchError::Parse(e.to_string()))?;
+            let items = json.as_array().cloned().unwrap_or_default();
+            let count = items.len();
+            for r in items {
+                if r["archived"].as_bool().unwrap_or(false) {
+                    continue;
+                }
+                if let Some(name) = r["full_name"].as_str()
+                    && seen.insert(name.to_string())
+                {
+                    repos.push(name.to_string());
+                }
             }
-            Err(e) => return Err(e),
-        };
-
-        let json: serde_json::Value = res
-            .json()
-            .await
-            .map_err(|e| FetchError::Parse(e.to_string()))?;
-        let items = json.as_array().cloned().unwrap_or_default();
-
-        let repos = items
-            .into_iter()
-            .filter(|r| !r["archived"].as_bool().unwrap_or(false))
-            .filter_map(|r| r["full_name"].as_str().map(String::from))
-            .collect();
+            if count < PER_PAGE {
+                break;
+            }
+        }
 
         Ok(repos)
     }
@@ -439,6 +487,13 @@ impl ScanRepository for GithubApi {
     }
 
     async fn fetch_file_content(&self, api_url: &str) -> Result<String, FetchError> {
+        // Never send GITHUB_TOKEN to an unexpected host.
+        if !api_url.starts_with("https://api.github.com/") {
+            return Err(FetchError::Network(format!(
+                "refused non-GitHub API URL: {}",
+                api_url
+            )));
+        }
         let res = self
             .get_with_rotation(api_url, "application/vnd.github.raw+json")
             .await?;
@@ -629,5 +684,15 @@ mod tests {
         let mut results = Vec::new();
         collect_search_page(&json, &mut seen, &mut results);
         assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_file_content_refuses_non_github_hosts() {
+        let api = GithubApi::new(vec!["ghp_testtoken".to_string()]);
+        let err = api
+            .fetch_file_content("https://evil.invalid/steal-token")
+            .await
+            .expect_err("must reject off-host API URL");
+        assert!(matches!(err, FetchError::Network(_)));
     }
 }

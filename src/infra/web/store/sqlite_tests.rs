@@ -375,3 +375,140 @@ fn refuses_a_database_from_a_newer_build() {
     }
     assert!(SqliteStore::open(&path).is_err());
 }
+
+#[test]
+fn migration_failure_rolls_back_schema_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE calibration (id INTEGER, AUTH_WALL INTEGER); INSERT INTO calibration VALUES (7,1);").unwrap();
+    drop(conn);
+    assert!(SqliteStore::open(&path).is_err());
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(check_version(&conn).unwrap(), 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('calibration')",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        conn.query_row("SELECT id FROM calibration", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='hosts'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn offline_report_holds_one_read_only_snapshot() {
+    let (dir, writer) = store();
+    let engagement = engagement();
+    writer.ensure_engagement(&engagement).await.unwrap();
+    let path = dir.path().join("creed.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("INSERT INTO runs(engagement_id,started_at,stats_json) VALUES('eng-1','first',json_object('findings',0)),('other','second',NULL)").unwrap();
+    let (reader, history) = SqliteStore::open_report(&path, &engagement).unwrap();
+    assert!(history.scope_matches_database);
+    assert_eq!(history.runs.len(), 1);
+    assert_eq!(history.runs[0].findings, Some(0));
+    assert_eq!(history.runs[0].requests, None);
+    assert!(reader.ensure_engagement(&engagement).await.is_err());
+    conn.execute_batch("INSERT INTO runs(engagement_id,started_at) VALUES('eng-1','third')")
+        .unwrap();
+    assert_eq!(
+        reader
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM runs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    drop(reader);
+    let (_, updated) = SqliteStore::open_report(&path, &engagement).unwrap();
+    assert_eq!(updated.runs.len(), 2);
+    assert!(updated.runs[0].findings.is_none());
+}
+
+#[tokio::test]
+async fn findings_are_linked_to_the_run_that_observed_them() {
+    let (dir, store) = store();
+    let engagement = engagement();
+    store
+        .ensure_engagement(&engagement)
+        .await
+        .expect("engagement");
+    store
+        .save_host(
+            &engagement.id,
+            &Host {
+                hostname: "www.example.com".to_string(),
+                ip: None,
+                cname: None,
+                waf: None,
+                scheme: Scheme::Https,
+            },
+        )
+        .await
+        .expect("host");
+    let finding = Finding {
+        engagement_id: engagement.id.clone(),
+        hostname: "www.example.com".to_string(),
+        url: "https://www.example.com/".to_string(),
+        kind: FindingKind::Exposure,
+        severity: Severity::High,
+        confidence: Confidence::Confirmed,
+        fingerprint: fingerprint(&[
+            "check",
+            "title",
+            "www.example.com",
+            "https://www.example.com/",
+        ]),
+        title: "Exposed".to_string(),
+        detail: serde_json::json!({"url": "https://www.example.com/"}),
+        validation: None,
+        first_seen: "2026-12-08T00:00:00Z".to_string(),
+        last_seen: "2026-12-08T00:00:00Z".to_string(),
+    };
+
+    let run_one = store.start_run(&engagement.id).await.expect("run one");
+    store.save_finding(&finding).await.expect("save once");
+    store.save_finding(&finding).await.expect("save twice");
+    store
+        .finish_run(run_one, r#"{"findings":1}"#)
+        .await
+        .expect("finish one");
+
+    // A save outside any run must not attach itself to a past run.
+    store
+        .save_finding(&finding)
+        .await
+        .expect("save outside run");
+
+    let run_two = store.start_run(&engagement.id).await.expect("run two");
+    store.save_finding(&finding).await.expect("save in run two");
+    store
+        .finish_run(run_two, r#"{"findings":1}"#)
+        .await
+        .expect("finish two");
+
+    let path = dir.path().join("creed.db");
+    let (_reader, history) = SqliteStore::open_report(&path, &engagement).expect("report");
+    assert_eq!(history.runs.len(), 2);
+    assert_eq!(history.runs[0].id, run_two);
+    assert_eq!(history.runs[0].linked_findings, Some(1));
+    assert_eq!(history.runs[1].id, run_one);
+    assert_eq!(history.runs[1].linked_findings, Some(1));
+}

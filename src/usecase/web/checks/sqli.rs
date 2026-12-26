@@ -38,7 +38,8 @@ impl ExposureCheck for SqlInjectionCheck {
 
         for point in fallback_points(context) {
             let probe = Probe::from_point(&point, "%27");
-            if !seen.insert(probe.url.clone()) {
+            let dedup_key = (probe.method, probe.url.clone(), probe.body.clone());
+            if !seen.insert(dedup_key) {
                 continue;
             }
             let Ok(response) = probe_fetch(transport, context, &probe).await else {
@@ -91,7 +92,16 @@ async fn time_based_sqli(
 ) -> Vec<CheckFinding> {
     let mut findings = Vec::new();
     for point in context.injection_points.iter().take(SQL_TIME_MAX_POINTS) {
-        if let Some((probe, payload)) = confirm_delay(context, transport, point).await {
+        if let Some((probe, control, payload)) = confirm_delay(context, transport, point).await {
+            let mut detail = serde_json::json!({
+                "check": "sqli-blind",
+                "param": point.param,
+                "payload": payload,
+                "control_url": control.url,
+            });
+            if let Some(body) = &control.body {
+                detail["control_body"] = serde_json::json!(body);
+            }
             findings.push(sql_finding(
                 &probe,
                 &point.param,
@@ -107,7 +117,7 @@ async fn time_based_sqli(
                     "Send the SLEEP payload and compare latency with a benign value",
                     "Widen with boolean/UNION extraction once the delay is confirmed",
                 ]),
-                serde_json::json!({ "check": "sqli-blind", "param": point.param, "payload": payload }),
+                detail,
             ));
         }
     }
@@ -120,10 +130,11 @@ async fn confirm_delay(
     context: &CheckContext<'_>,
     transport: &dyn Transport,
     point: &crate::domain::web::checks::InjectionPoint,
-) -> Option<(Probe, String)> {
+) -> Option<(Probe, Probe, String)> {
     for payload in [
         "%27%20AND%20SLEEP(3)--%20-",
         "%27%20AND%20pg_sleep(3)--%20-",
+        "%27%3BWAITFOR%20DELAY%20%270%3A0%3A3%27--",
     ] {
         let mut confirmed = true;
         for _ in 0..2 {
@@ -143,7 +154,11 @@ async fn confirm_delay(
             }
         }
         if confirmed {
-            return Some((Probe::from_point(point, payload), payload.to_string()));
+            return Some((
+                Probe::from_point(point, payload),
+                Probe::from_point(point, "creed1"),
+                payload.to_string(),
+            ));
         }
     }
     None

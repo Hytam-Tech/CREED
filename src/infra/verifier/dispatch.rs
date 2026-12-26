@@ -510,6 +510,40 @@ impl CredentialVerifier {
                 })
                 .await
             }
+            "Cloudflare API Token" => {
+                let res = self
+                    .client
+                    .get("https://api.cloudflare.com/client/v4/user/tokens/verify")
+                    .header("Authorization", format!("Bearer {}", value))
+                    .send()
+                    .await;
+                verify_json_response(res, |json| {
+                    if json["success"].as_bool() == Some(true)
+                        && json["result"]["status"].as_str() == Some("active")
+                    {
+                        Some("Active Cloudflare API token".to_string())
+                    } else {
+                        None
+                    }
+                })
+                .await
+            }
+            "DeepSeek API Key" => {
+                let res = self
+                    .client
+                    .get("https://api.deepseek.com/models")
+                    .header("Authorization", format!("Bearer {}", value))
+                    .send()
+                    .await;
+                verify_json_response(res, |json| {
+                    if json["data"].is_array() {
+                        Some("Active DeepSeek API key".to_string())
+                    } else {
+                        None
+                    }
+                })
+                .await
+            }
             "Resend Key" => {
                 let res = self
                     .client

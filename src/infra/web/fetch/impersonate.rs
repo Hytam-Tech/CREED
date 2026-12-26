@@ -9,7 +9,7 @@
 use async_trait::async_trait;
 use std::time::Instant;
 
-use crate::domain::web::ports::{FetchError, FetchRequest, FetchResponse, HttpMethod, Transport};
+use crate::domain::web::ports::{FetchError, FetchRequest, FetchResponse, Transport};
 use crate::domain::web::scope::Scope;
 
 const MAX_REDIRECTS: usize = 5;
@@ -148,11 +148,7 @@ impl CurlImpersonate {
                 &request.max_body.to_string(),
             ])
             .arg("-X")
-            .arg(match request.method {
-                HttpMethod::Get => "GET",
-                HttpMethod::Post => "POST",
-                HttpMethod::Trace => "TRACE",
-            });
+            .arg(request.method.as_str());
         for (name, value) in &request.headers {
             command.arg("-H").arg(format!("{}: {}", name, value));
         }
@@ -264,6 +260,7 @@ fn parse_status(line: &[u8]) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::web::ports::HttpMethod;
     use std::time::Duration;
 
     #[test]

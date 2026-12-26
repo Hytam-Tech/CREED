@@ -1,7 +1,7 @@
 use async_trait::async_trait;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::domain::web::ports::{FetchError, FetchRequest, FetchResponse, Transport};
 
@@ -67,10 +67,17 @@ fn retry_after(response: &FetchResponse) -> Option<Duration> {
         .map(|seconds| Duration::from_secs(seconds).min(BACKOFF_CAP))
 }
 
+struct HostPace {
+    current_delay: Duration,
+    next_allowed: Instant,
+    clean_streak: u32,
+}
+
 pub struct PacedTransport {
     inner: Arc<dyn Transport>,
     delay: Duration,
     tracker: Arc<ThrottleTracker>,
+    hosts: Mutex<HashMap<String, HostPace>>,
 }
 
 impl PacedTransport {
@@ -81,35 +88,101 @@ impl PacedTransport {
                 inner,
                 delay,
                 tracker: tracker.clone(),
+                hosts: Mutex::new(HashMap::new()),
             },
             tracker,
         )
+    }
+
+    fn reserve_wait(&self, host: &str) -> Duration {
+        let now = Instant::now();
+        let Ok(mut map) = self.hosts.lock() else {
+            return self.delay;
+        };
+        let entry = map.entry(host.to_string()).or_insert_with(|| HostPace {
+            current_delay: self.delay,
+            next_allowed: now,
+            clean_streak: 0,
+        });
+        let delay = entry.current_delay;
+        if delay.is_zero() && entry.next_allowed <= now {
+            return Duration::ZERO;
+        }
+        let target = if entry.next_allowed > now {
+            entry.next_allowed
+        } else {
+            now + delay
+        };
+        entry.next_allowed = target + delay;
+        target.saturating_duration_since(now)
+    }
+
+    fn on_throttled(&self, host: &str, hint: Option<Duration>) -> Duration {
+        let now = Instant::now();
+        let Ok(mut map) = self.hosts.lock() else {
+            return hint.unwrap_or(Duration::from_millis(500)).min(BACKOFF_CAP);
+        };
+        let entry = map.entry(host.to_string()).or_insert_with(|| HostPace {
+            current_delay: self.delay,
+            next_allowed: now,
+            clean_streak: 0,
+        });
+        entry.clean_streak = 0;
+        let base = if entry.current_delay.is_zero() {
+            Duration::from_millis(500)
+        } else {
+            entry.current_delay.saturating_mul(2)
+        };
+        let next_delay = hint.map_or(base, |h| base.max(h)).min(BACKOFF_CAP);
+        entry.current_delay = next_delay;
+        entry.next_allowed = now + next_delay;
+        next_delay
+    }
+
+    fn on_clean(&self, host: &str) {
+        let Ok(mut map) = self.hosts.lock() else {
+            return;
+        };
+        if let Some(entry) = map.get_mut(host) {
+            entry.clean_streak = entry.clean_streak.saturating_add(1);
+            if entry.clean_streak >= 4 && entry.current_delay > self.delay {
+                entry.current_delay = (entry.current_delay / 2).max(self.delay);
+                entry.clean_streak = 0;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn host_delay(&self, host: &str) -> Duration {
+        self.hosts
+            .lock()
+            .ok()
+            .and_then(|map| map.get(host).map(|entry| entry.current_delay))
+            .unwrap_or(self.delay)
     }
 }
 
 #[async_trait]
 impl Transport for PacedTransport {
     async fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError> {
-        if !self.delay.is_zero() {
-            tokio::time::sleep(self.delay).await;
+        let host = host_of(&request.url).unwrap_or_default();
+        let initial_wait = self.reserve_wait(&host);
+        if !initial_wait.is_zero() {
+            tokio::time::sleep(initial_wait).await;
         }
         let mut response = self.inner.fetch(request).await?;
         let mut attempt = 0;
         while is_throttle_response(&response) && attempt < MAX_THROTTLE_RETRIES {
             attempt += 1;
-            let base = if self.delay.is_zero() {
-                Duration::from_millis(500)
-            } else {
-                self.delay
-            };
-            let wait = retry_after(&response)
-                .unwrap_or_else(|| base.saturating_mul(2u32.pow(attempt)))
-                .min(BACKOFF_CAP);
+            let wait = self.on_throttled(&host, retry_after(&response));
             tokio::time::sleep(wait).await;
             response = self.inner.fetch(request).await?;
         }
         if is_throttle_response(&response) {
+            let _ = self.on_throttled(&host, retry_after(&response));
             self.tracker.record(&request.url);
+        } else {
+            self.on_clean(&host);
         }
         Ok(response)
     }
@@ -223,5 +296,36 @@ mod tests {
             .await
             .expect("fetch");
         assert!(tracker.was_throttled("busy.example"));
+    }
+
+    #[tokio::test]
+    async fn adaptive_pacing_raises_host_delay_on_429_and_decays_after_clean_streak() {
+        let inner = Arc::new(CountingTransport {
+            calls: AtomicUsize::new(0),
+            statuses: vec![429, 200, 200, 200, 200, 200],
+            headers: Vec::new(),
+        });
+        let (paced, tracker) = PacedTransport::new(inner, Duration::from_millis(10));
+        paced
+            .fetch(&request("https://adapt.example/1"))
+            .await
+            .expect("first fetch");
+        assert!(!tracker.was_throttled("adapt.example"));
+        let raised = paced.host_delay("adapt.example");
+        assert!(
+            raised > Duration::from_millis(10),
+            "expected raised delay, got {raised:?}"
+        );
+        // Three more clean fetches reach the clean streak (4 total) and halve the delay.
+        for i in 2..=4 {
+            paced
+                .fetch(&request(&format!("https://adapt.example/{i}")))
+                .await
+                .expect("clean fetch");
+        }
+        assert!(
+            paced.host_delay("adapt.example") < raised,
+            "expected delay decay after clean streak"
+        );
     }
 }

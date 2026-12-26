@@ -113,6 +113,7 @@ pub async fn execute(deps: &HuntDeps, config: &HuntConfig) -> Result<HuntSummary
     };
     let mut dry_streak = 0usize;
     let mut backoff = SourceBackoff::default();
+    let mut warned_wildcard = false;
 
     loop {
         if let Some(duration) = config.duration
@@ -141,7 +142,14 @@ pub async fn execute(deps: &HuntDeps, config: &HuntConfig) -> Result<HuntSummary
             .await
             .map_err(HuntError::Store)?;
 
-        let discovery = discover(deps, config, &mut backoff, summary.cycles).await;
+        let discovery = discover(
+            deps,
+            config,
+            &mut backoff,
+            &mut warned_wildcard,
+            summary.cycles,
+        )
+        .await;
         let requeued = deps
             .store
             .requeue_candidates(
@@ -255,6 +263,7 @@ async fn discover(
     deps: &HuntDeps,
     config: &HuntConfig,
     backoff: &mut SourceBackoff,
+    warned_wildcard: &mut bool,
     cycle: usize,
 ) -> Discovery {
     let mut hosts = Vec::new();
@@ -290,6 +299,18 @@ async fn discover(
             let Some(host) = normalize_host(&target.host) else {
                 continue;
             };
+            if !*warned_wildcard {
+                let base = crate::domain::web::hunt::registrable_domain(&host);
+                if let Some(ip) =
+                    crate::usecase::web::discover::wildcard_address(deps.resolver.as_ref(), &base)
+                        .await
+                {
+                    errors.push(format!(
+                        "wildcard DNS: *.{base} resolves to {ip}; feed hosts may be wildcard records"
+                    ));
+                    *warned_wildcard = true;
+                }
+            }
             if deps.skip.contains(&host) {
                 continue;
             }
@@ -343,6 +364,7 @@ async fn scan_cycle(deps: &HuntDeps, config: &HuntConfig, targets: Vec<Target>) 
                 verbose: config.verbose,
                 depth: config.depth,
                 max_pages: config.max_pages,
+                max_time: None,
                 replay_cookies: false,
                 auth_marker: None,
                 auth: AuthContext::empty(),
@@ -353,6 +375,11 @@ async fn scan_cycle(deps: &HuntDeps, config: &HuntConfig, targets: Vec<Target>) 
                 headless: false,
                 seed: config.seed,
                 throttled: Arc::new(crate::infra::web::fetch::pace::ThrottleTracker::default()),
+                only_checks: Vec::new(),
+                exclude_checks: Vec::new(),
+                exclude_paths: Vec::new(),
+                wordlist: None,
+                ports: None,
             };
             async move {
                 progress.set_message(target.host.clone());

@@ -4,6 +4,49 @@ All notable changes to Creed are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-27
+
+Hardens live probing and expands what the scanner can prove.
+
+### Added
+
+- **Cookie value intelligence** — decodes F5 `BIGipServer` hex-encoded IPv4
+  values and dotted private addresses in cookie values, flagging internal IP
+  disclosure.
+- **HSTS directive validation** — weak `max-age`, missing `includeSubDomains`,
+  and missing `preload`.
+- **Modern header checks** — `Permissions-Policy` wildcard directives, legacy
+  `X-XSS-Protection`, `Cross-Origin-Opener/Resource/Embedder-Policy` gaps, and
+  missing `security.txt`.
+- **Edge and framework fingerprinting** — F5 BIG-IP detection (`TS*` /
+  `BIGipServer` cookies, reject pages), Next.js deployment metadata (`dpl=`,
+  `x-nextjs-*` headers), an HTTP:80 vs HTTPS fingerprint comparison, and
+  asset-divergence notes with resolved IPs.
+- **`--max-time <secs>`** — per-host crawl deadline; on expiry the scan stops
+  and still writes a partial report (default 300, `0` off).
+- **`--passive-discover`** — seeds a single-target scan with passive subdomain
+  feeds (crt.sh, OTX, RapidDNS, HackerTarget, UrlScan) with wildcard-DNS
+  warnings.
+- **Local file inclusion / path traversal** check with a benign control value.
+- **Caching transport** for pure-path GETs and bounded intra-host concurrency.
+
+### Changed
+
+- `organizational_domain` now honours multi-label public suffixes (`go.id`,
+  `ac.id`, `or.id`, `web.id`, and peers), fixing false missing-DMARC/SPF
+  findings on `.id` domains.
+- Cookie `Secure` / `HttpOnly` / `SameSite` gaps are reported as findings
+  instead of being excluded as routine hygiene.
+- Discovered origins under CSP `connect-src` or embedded in JavaScript are
+  probed with read-only GET/OPTIONS; origins and scripts are now collected from
+  every crawled page, not just the root.
+
+### Fixed
+
+- Redirect `Set-Cookie` headers are preserved for downstream checks.
+- Unbounded scans no longer hang without output; expiry produces a partial
+  report and a status note.
+
 ## [0.1.2] - 2026-12-12
 
 The release that adds **live website exposure scanning** on top of the GitHub
@@ -75,5 +118,6 @@ First public release.
 - Zero-clone scanning of repository history through the GitHub API.
 - JSON and text output; strict mode that shows only proven-live credentials.
 
+[0.1.3]: https://github.com/Hytam-Tech/CREED/releases/tag/v0.1.3
 [0.1.2]: https://github.com/Hytam-Tech/CREED/releases/tag/v0.1.2
 [0.1.0]: https://github.com/Hytam-Tech/CREED/releases/tag/v0.1.0

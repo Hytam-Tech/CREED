@@ -158,6 +158,70 @@ impl RegexParser {
                 "Discord Webhook",
                 r"https://(?:discord|discordapp)\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_\-]{60,}",
             ),
+            (
+                "Vercel Token",
+                r#"(?i)\bVERCEL_TOKEN\s*[:=]\s*["']?([A-Za-z0-9_]{24,64})["']?"#,
+            ),
+            (
+                "Heroku API Key",
+                r#"(?i)\bHEROKU_API_KEY\s*[:=]\s*["']?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|HRKU-[A-Za-z0-9_\-]{30,80})["']?"#,
+            ),
+            (
+                "Cloudflare API Token",
+                r#"(?i)\b(?:CLOUDFLARE|CF)_API_TOKEN\s*[:=]\s*["']?([A-Za-z0-9_\-]{36,64})["']?"#,
+            ),
+            (
+                "DeepSeek API Key",
+                r#"(?i)\bDEEPSEEK_API_KEY\s*[:=]\s*["']?(sk-[a-f0-9]{32})["']?"#,
+            ),
+            (
+                "Mistral API Key",
+                r#"(?i)\bMISTRAL_API_KEY\s*[:=]\s*["']?([A-Za-z0-9]{32,64})["']?"#,
+            ),
+            (
+                "Cohere API Key",
+                r#"(?i)\bCOHERE_API_KEY\s*[:=]\s*["']?([A-Za-z0-9]{32,64})["']?"#,
+            ),
+            (
+                "Together API Key",
+                r#"(?i)\bTOGETHER_API_KEY\s*[:=]\s*["']?([a-f0-9]{64}|tgp_v1_[A-Za-z0-9_\-]{32,})["']?"#,
+            ),
+            (
+                "ElevenLabs API Key",
+                r#"(?i)\bELEVENLABS_API_KEY\s*[:=]\s*["']?(sk_[a-f0-9]{40,}|[a-f0-9]{32})["']?"#,
+            ),
+            (
+                "Atlassian API Token",
+                r#"(?i)\b(?:ATLASSIAN|JIRA)_API_TOKEN\s*[:=]\s*["']?(ATATT3x[A-Za-z0-9_\-=]{40,}|[A-Za-z0-9]{24})["']?"#,
+            ),
+            (
+                "Datadog API Key",
+                r#"(?i)\b(?:DATADOG|DD)_API_KEY\s*[:=]\s*["']?([a-f0-9]{32})["']?"#,
+            ),
+            (
+                "Snyk Token",
+                r#"(?i)\bSNYK_TOKEN\s*[:=]\s*["']?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})["']?"#,
+            ),
+            (
+                "CircleCI Token",
+                r#"(?i)\bCIRCLECI_TOKEN\s*[:=]\s*["']?([a-f0-9]{40}|CCIPAT_[A-Za-z0-9_\-]{30,})["']?"#,
+            ),
+            (
+                "Postmark API Key",
+                r#"(?i)\bPOSTMARK_API_KEY\s*[:=]\s*["']?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})["']?"#,
+            ),
+            (
+                "Pushover Token",
+                r#"(?i)\bPUSHOVER_TOKEN\s*[:=]\s*["']?([a-zA-Z0-9]{30})["']?"#,
+            ),
+            (
+                "Elasticsearch URI",
+                r#"(?i)\bELASTICSEARCH_URL\s*[:=]\s*["']?(https?://[^\s"'<>:@]{1,64}:[^\s"'<>@]{1,128}@[a-zA-Z0-9.\-]{3,253}(?::[0-9]{1,5})?(?:/[^\s"'<>?#]*)?)["']?"#,
+            ),
+            (
+                "Kafka SASL Password",
+                r#"(?i)\bKAFKA_SASL_PASSWORD\s*[:=]\s*["']?([^\s"']{12,128})["']?"#,
+            ),
         ];
 
         let patterns = raw_patterns
@@ -173,7 +237,10 @@ impl RegexParser {
         let mut seen = HashSet::new();
 
         for (name, regex) in &self.patterns {
-            for mat in regex.find_iter(text) {
+            for caps in regex.captures_iter(text) {
+                let Some(mat) = caps.get(1).or_else(|| caps.get(0)) else {
+                    continue;
+                };
                 let raw = mat.as_str().trim();
                 let value = raw.trim_end_matches(&['.', ',', ';', ')', ']', '}'][..]);
 
@@ -200,6 +267,11 @@ impl RegexParser {
             }
         }
         found
+    }
+
+    #[cfg(test)]
+    pub fn detector_names(&self) -> Vec<&'static str> {
+        self.patterns.iter().map(|(name, _)| *name).collect()
     }
 }
 
@@ -391,6 +463,7 @@ fn is_db_uri_type(cred_type: &str) -> bool {
             | "AMQP URI"
             | "SMTP URI"
             | "ClickHouse URI"
+            | "Elasticsearch URI"
     )
 }
 

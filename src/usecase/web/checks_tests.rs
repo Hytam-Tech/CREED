@@ -200,7 +200,10 @@ async fn header_check_flags_cors_credentials_and_trace() {
     let root = with_headers(
         200,
         &[
-            ("strict-transport-security", "max-age=31536000"),
+            (
+                "strict-transport-security",
+                "max-age=31536000; includeSubDomains; preload",
+            ),
             (
                 "content-security-policy",
                 "default-src 'self'; frame-ancestors 'none'",
@@ -281,10 +284,16 @@ async fn header_check_reports_missing_protections() {
 }
 
 #[tokio::test]
-async fn routine_cookie_flags_are_out_of_scope_notes() {
+async fn cookie_flag_findings_are_reported_and_topology_is_decoded() {
     let root = with_headers(
         200,
-        &[("set-cookie", "sid=abc; Path=/; SameSite=Lax")],
+        &[
+            ("set-cookie", "sid=abc; Path=/; SameSite=Lax"),
+            (
+                "set-cookie",
+                "BIGipServer~pajakgoid_tenant~pajakgoid_app~pajakgoid-web_pool=rd1256o00000000000000000000ffff0a82053bo8080; Path=/; Secure; HttpOnly; SameSite=Lax",
+            ),
+        ],
         b"ok",
     );
     let transport = MethodStub {
@@ -298,8 +307,19 @@ async fn routine_cookie_flags_are_out_of_scope_notes() {
         .iter()
         .find(|f| f.title.contains("missing HttpOnly"))
         .expect("httponly finding");
-    assert_eq!(httponly.detail["class"], serde_json::json!("note"));
-    assert_eq!(httponly.detail["out_of_scope"], "Cookie flag hygiene");
+    assert!(httponly.detail.get("out_of_scope").is_none());
+    assert!(httponly.detail.get("class").is_none());
+    let topology = findings
+        .iter()
+        .find(|f| f.title.contains("discloses internal IP"))
+        .expect("topology finding");
+    assert_eq!(topology.detail["internal_ip"], "10.130.5.59");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.title.contains("BIGipServer") && f.title.contains("discloses")),
+        "full BIGipServer header must decode"
+    );
 }
 
 #[tokio::test]
@@ -1503,4 +1523,302 @@ async fn xxe_confirms_only_on_an_xml_body() {
     assert_eq!(findings[0].detail["check"], "xxe");
     assert_eq!(findings[0].severity, Severity::Critical);
     assert_eq!(findings[0].url, "https://example.com/soap");
+}
+
+#[tokio::test]
+async fn lfi_confirms_traversal_reading_passwd_but_not_a_reflection() {
+    let point = crate::domain::web::checks::InjectionPoint {
+        url: "https://example.com/download?file=__creed_probe__".to_string(),
+        param: "file".to_string(),
+        method: crate::domain::web::ports::HttpMethod::Get,
+        body: None,
+    };
+    let control_url = point.with_payload(&urlencode("creed-lfi-control")).0;
+    let probe_url = point
+        .with_payload(&urlencode("../../../../../../etc/passwd"))
+        .0;
+    let calibration = calibration(0);
+    let root = response(200, b"root");
+
+    let mut responses = HashMap::new();
+    responses.insert(
+        probe_url.clone(),
+        with_headers(
+            200,
+            &[("content-type", "text/plain")],
+            b"root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:",
+        ),
+    );
+    responses.insert(
+        control_url.clone(),
+        with_headers(200, &[("content-type", "text/plain")], b"no such file"),
+    );
+    let transport = StubTransport { responses };
+    let findings = LfiCheck
+        .run(
+            &context_with_points(&calibration, &root, std::slice::from_ref(&point)),
+            &transport,
+        )
+        .await;
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].detail["check"], "lfi");
+    assert_eq!(
+        findings[0].detail["exploit"]["proof"]["kind"],
+        "body_contains"
+    );
+
+    let mut responses = HashMap::new();
+    responses.insert(
+        probe_url,
+        with_headers(200, &[("content-type", "text/plain")], b"root:x:0:0:"),
+    );
+    responses.insert(
+        control_url,
+        with_headers(200, &[("content-type", "text/plain")], b"root:x:0:0:"),
+    );
+    let transport = StubTransport { responses };
+    assert!(
+        LfiCheck
+            .run(
+                &context_with_points(&calibration, &root, &[point]),
+                &transport
+            )
+            .await
+            .is_empty(),
+        "a marker the control also returns is not LFI"
+    );
+}
+
+#[tokio::test]
+async fn reflected_xss_flags_single_quote_breakout_only_when_that_variant_is_raw() {
+    let point = crate::domain::web::checks::InjectionPoint {
+        url: "https://example.com/view?q=__creed_probe__".to_string(),
+        param: "q".to_string(),
+        method: crate::domain::web::ports::HttpMethod::Get,
+        body: None,
+    };
+    let marker = "'><creedx>";
+    let probe_url = point.with_payload(&urlencode(marker)).0;
+    let mut responses = HashMap::new();
+    responses.insert(
+        probe_url,
+        with_headers(
+            200,
+            &[("content-type", "text/html")],
+            format!("<input value='{}'>", marker).as_bytes(),
+        ),
+    );
+    let transport = StubTransport { responses };
+    let calibration = calibration(0);
+    let root = response(200, b"root");
+    let findings = ReflectedXssCheck
+        .run(
+            &context_with_points(&calibration, &root, std::slice::from_ref(&point)),
+            &transport,
+        )
+        .await;
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].detail["payload"], marker);
+}
+
+#[tokio::test]
+async fn header_check_flags_csp_inline_scripts_unless_a_nonce_is_present() {
+    let transport = MethodStub {
+        responses: HashMap::new(),
+    };
+    let calibration = calibration(0);
+    let root = with_headers(
+        200,
+        &[
+            ("strict-transport-security", "max-age=31536000"),
+            ("x-frame-options", "DENY"),
+            (
+                "content-security-policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'",
+            ),
+        ],
+        b"ok",
+    );
+    let findings = HeaderCheck
+        .run(&context(&calibration, &root), &transport)
+        .await;
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.title.contains("inline scripts") && f.severity == Severity::Low)
+    );
+
+    let root = with_headers(
+        200,
+        &[
+            ("strict-transport-security", "max-age=31536000"),
+            ("x-frame-options", "DENY"),
+            (
+                "content-security-policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline' 'nonce-abc123'",
+            ),
+        ],
+        b"ok",
+    );
+    let findings = HeaderCheck
+        .run(&context(&calibration, &root), &transport)
+        .await;
+    assert!(
+        !findings.iter().any(|f| f.title.contains("inline scripts")),
+        "a nonce makes browsers ignore 'unsafe-inline'"
+    );
+}
+
+#[tokio::test]
+async fn header_check_flags_csp_eval_broad_sources_and_missing_restrictions() {
+    let transport = MethodStub {
+        responses: HashMap::new(),
+    };
+    let calibration = calibration(0);
+    let root = with_headers(
+        200,
+        &[
+            ("strict-transport-security", "max-age=31536000"),
+            ("x-frame-options", "DENY"),
+            (
+                "content-security-policy",
+                "default-src 'self'; script-src 'self' 'unsafe-eval' * http: data:",
+            ),
+        ],
+        b"ok",
+    );
+    let findings = HeaderCheck
+        .run(&context(&calibration, &root), &transport)
+        .await;
+    let titles: Vec<&str> = findings.iter().map(|f| f.title.as_str()).collect();
+    assert!(titles.iter().any(|t| t.contains("'unsafe-eval'")));
+    assert!(titles.iter().any(|t| t.contains("broad script sources")));
+    assert!(titles.iter().any(|t| t.contains("object embeds")));
+    assert!(titles.iter().any(|t| t.contains("base-uri")));
+
+    let root = with_headers(
+        200,
+        &[
+            ("strict-transport-security", "max-age=31536000"),
+            ("x-frame-options", "DENY"),
+            (
+                "content-security-policy",
+                "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+        ],
+        b"ok",
+    );
+    let findings = HeaderCheck
+        .run(&context(&calibration, &root), &transport)
+        .await;
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f.title.contains("Content-Security-Policy")),
+        "a hardened CSP should produce no CSP findings"
+    );
+}
+
+#[tokio::test]
+async fn header_check_flags_weak_hsts_and_missing_modern_headers() {
+    let transport = MethodStub {
+        responses: HashMap::new(),
+    };
+    let calibration = calibration(0);
+    let root = with_headers(
+        200,
+        &[
+            ("strict-transport-security", "max-age=31536000"),
+            ("x-frame-options", "DENY"),
+            (
+                "content-security-policy",
+                "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+            ("permissions-policy", "camera=*, geolocation=(self)"),
+            ("x-xss-protection", "1; mode=block"),
+        ],
+        b"<html><script src=\"/_next/static/chunks/a.js?dpl=abc123\"></script></html>",
+    );
+    let findings = HeaderCheck
+        .run(&context(&calibration, &root), &transport)
+        .await;
+    let titles: Vec<&str> = findings.iter().map(|f| f.title.as_str()).collect();
+    assert!(titles.iter().any(|t| t.contains("includeSubDomains")));
+    assert!(titles.iter().any(|t| t.contains("missing preload")));
+    assert!(titles.iter().any(|t| t.contains("wildcard camera")));
+    assert!(titles.iter().any(|t| t.contains("Next.js deployment")));
+    assert!(
+        !titles.iter().any(|t| t.contains("max-age is weak")),
+        "max-age=31536000 is above the weak threshold"
+    );
+}
+
+#[tokio::test]
+async fn trace_waf_reject_page_is_not_flagged() {
+    let root = with_headers(
+        200,
+        &[
+            (
+                "strict-transport-security",
+                "max-age=31536000; includeSubDomains; preload",
+            ),
+            (
+                "content-security-policy",
+                "default-src 'self'; frame-ancestors 'none'",
+            ),
+        ],
+        b"ok",
+    );
+    let mut responses = HashMap::new();
+    responses.insert(
+        "TRACE https://example.com/".to_string(),
+        response(
+            200,
+            b"Request Rejected support ID 123456 - the requested URL was rejected",
+        ),
+    );
+    let transport = MethodStub { responses };
+    let calibration = calibration(0);
+    let findings = HeaderCheck
+        .run(&context(&calibration, &root), &transport)
+        .await;
+    assert!(
+        !findings.iter().any(|f| f.title.contains("TRACE")),
+        "WAF rejection page is not a TRACE echo"
+    );
+}
+
+#[tokio::test]
+async fn header_check_notes_http_plain_fingerprint_divergence() {
+    let root = with_headers(
+        200,
+        &[
+            (
+                "strict-transport-security",
+                "max-age=31536000; includeSubDomains; preload",
+            ),
+            (
+                "content-security-policy",
+                "default-src 'self'; frame-ancestors 'none'",
+            ),
+            ("server", "nginx"),
+        ],
+        b"ok",
+    );
+    let mut responses = HashMap::new();
+    responses.insert(
+        "GET http://example.com/".to_string(),
+        with_headers(302, &[("server", "BigIP")], b""),
+    );
+    let transport = MethodStub { responses };
+    let calibration = calibration(0);
+    let findings = HeaderCheck
+        .run(&context(&calibration, &root), &transport)
+        .await;
+    let note = findings
+        .iter()
+        .find(|f| f.title.contains("HTTP:80 fingerprint differs"))
+        .expect("plain HTTP note");
+    assert_eq!(note.detail["http_server"], "BigIP");
+    assert_eq!(note.detail["https_server"], "nginx");
 }

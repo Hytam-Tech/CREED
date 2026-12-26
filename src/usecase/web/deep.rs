@@ -151,60 +151,62 @@ pub fn deep_paths() -> Vec<&'static str> {
     ]
 }
 
-pub async fn brute(
+pub async fn brute<S: AsRef<str>>(
     transport: &dyn Transport,
     context: &CheckContext<'_>,
-    paths: &[&str],
+    paths: &[S],
 ) -> Vec<CheckFinding> {
+    use futures::StreamExt;
     let base = context.base_url.trim_end_matches('/');
-    let mut findings = Vec::new();
 
-    for path in paths.iter().take(MAX_DEEP_PATHS) {
-        let url = format!("{}{}", base, path);
-        let request = FetchRequest {
-            method: HttpMethod::Get,
-            body: None,
-            url: url.clone(),
-            timeout: context.timeout,
-            max_body: context.max_body,
-            headers: context.headers.to_vec(),
-        };
-        let Ok(response) = transport.fetch(&request).await else {
-            continue;
-        };
-        if looks_like_soft_404(&response, context.calibration) || looks_like_block(&response) {
-            continue;
-        }
-
-        let (severity, confidence) = match response.status {
-            200 => (Severity::Low, Confidence::Likely),
-            401 | 403 => (Severity::Info, Confidence::Likely),
-            301 | 302 | 307 | 308 => (Severity::Info, Confidence::Candidate),
-            _ => continue,
-        };
-
-        findings.push(
-            CheckFinding {
-                kind: FindingKind::Exposure,
-                severity,
-                confidence,
-                title: format!("Interesting path: {}", path),
-                url,
-                detail: serde_json::json!({
-                    "check": "deep",
-                    "path": path,
-                    "status": response.status,
-                    "size": response.body.len(),
-                }),
-                // A fuzz hit is a lead, not proof: no "confirmed" label until
-                // something independent backs it.
-                validation: None,
+    futures::stream::iter(paths.iter().take(MAX_DEEP_PATHS))
+        .map(|path| async move {
+            let path = path.as_ref();
+            let url = format!("{}{}", base, path);
+            let request = FetchRequest {
+                method: HttpMethod::Get,
+                body: None,
+                url: url.clone(),
+                timeout: context.timeout,
+                max_body: context.max_body,
+                headers: context.headers.to_vec(),
+            };
+            let response = transport.fetch(&request).await.ok()?;
+            if looks_like_soft_404(&response, context.calibration) || looks_like_block(&response) {
+                return None;
             }
-            .note(),
-        );
-    }
 
-    findings
+            let (severity, confidence) = match response.status {
+                200 => (Severity::Low, Confidence::Likely),
+                401 | 403 => (Severity::Info, Confidence::Likely),
+                301 | 302 | 307 | 308 => (Severity::Info, Confidence::Candidate),
+                _ => return None,
+            };
+
+            Some(
+                CheckFinding {
+                    kind: FindingKind::Exposure,
+                    severity,
+                    confidence,
+                    title: format!("Interesting path: {}", path),
+                    url,
+                    detail: serde_json::json!({
+                        "check": "deep",
+                        "path": path,
+                        "status": response.status,
+                        "size": response.body.len(),
+                    }),
+                    // A fuzz hit is a lead, not proof: no "confirmed" label until
+                    // something independent backs it.
+                    validation: None,
+                }
+                .note(),
+            )
+        })
+        .buffer_unordered(8)
+        .filter_map(|item| async move { item })
+        .collect()
+        .await
 }
 
 #[cfg(test)]

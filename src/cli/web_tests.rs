@@ -328,3 +328,61 @@ fn origin_ip_takes_an_optional_port() {
     assert_eq!(full.to_string(), "203.0.113.10:8443");
     assert!(parse_origin_addr("not-an-ip", 443).is_err());
 }
+
+#[test]
+fn scan_parses_v1_flexibility_flags_and_config_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = dir.path().join("creed.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+target = "from-config.example"
+profile = "stealth"
+deep = true
+ports = [80, 443, 3000]
+exclude_hosts = ["cdn.example"]
+exclude_paths = ["/admin/delete"]
+checks = ["path", "headers"]
+"#,
+    )
+    .expect("write config");
+
+    let parsed = parse_scan_args(&args(&[
+        "--config",
+        cfg.to_str().unwrap(),
+        "--target",
+        "override.example",
+        "--proxy",
+        "http://127.0.0.1:8080",
+        "--exclude-checks",
+        "headers",
+        "--exclude-path",
+        "/billing/cancel",
+    ]))
+    .expect("parse");
+
+    assert_eq!(parsed.target.as_deref(), Some("override.example"));
+    assert_eq!(parsed.profile, Profile::Stealth);
+    assert!(parsed.deep);
+    assert_eq!(parsed.ports, Some(vec![80, 443, 3000]));
+    assert_eq!(parsed.proxy.as_deref(), Some("http://127.0.0.1:8080"));
+    assert_eq!(parsed.exclude_hosts, vec!["cdn.example".to_string()]);
+    assert_eq!(
+        parsed.exclude_paths,
+        vec!["/admin/delete".to_string(), "/billing/cancel".to_string()]
+    );
+    assert_eq!(
+        parsed.only_checks,
+        vec!["path".to_string(), "headers".to_string()]
+    );
+    assert_eq!(parsed.exclude_checks, vec!["headers".to_string()]);
+
+    let clash = parse_scan_args(&args(&[
+        "--target",
+        "x",
+        "--impersonate",
+        "--proxy",
+        "http://127.0.0.1:8080",
+    ]));
+    assert!(clash.err().expect("clash").contains("--proxy"));
+}

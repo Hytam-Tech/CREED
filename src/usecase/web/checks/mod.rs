@@ -23,7 +23,7 @@ pub async fn calibrate(
     let seed = seed.unwrap_or_else(rand::random);
     let probe_paths = random_probe_paths(seed);
     let root_url = root.final_url.trim_end_matches('/');
-    let mut last: Option<FetchResponse> = None;
+    let mut probes: Vec<FetchResponse> = Vec::with_capacity(probe_paths.len());
 
     for path in &probe_paths {
         let request = FetchRequest {
@@ -35,11 +35,14 @@ pub async fn calibrate(
             headers: headers.to_vec(),
         };
         if let Ok(response) = transport.fetch(&request).await {
-            last = Some(response);
+            probes.push(response);
         }
     }
 
-    let reference = last.as_ref().unwrap_or(root);
+    // Use the median-sized response across the 3 probes so a single transient
+    // outlier does not skew the soft-404 baseline.
+    probes.sort_by_key(|response| response.body.len());
+    let reference = probes.get(probes.len() / 2).unwrap_or(root);
     let soft404_size = reference.body.len();
     let soft404_hash = hash_body(&reference.body);
 
@@ -90,11 +93,16 @@ pub fn finding_from_check(
     ]);
     let mut detail = check.detail.clone();
     if let Some(object) = detail.as_object_mut() {
+        let method = object
+            .get("method")
+            .and_then(|value| value.as_str())
+            .unwrap_or("GET")
+            .to_string();
         object.insert("url".to_string(), serde_json::json!(check.url));
         object.insert(
             "evidence".to_string(),
             serde_json::json!({
-                "request": { "method": "GET", "url": check.url },
+                "request": { "method": method, "url": check.url },
                 "status": check.detail.get("status").cloned().unwrap_or(serde_json::Value::Null),
                 "matched": check.validation.as_ref().map(|v| v.detail.clone()),
                 "why": check
@@ -188,14 +196,14 @@ async fn probe_fetch(
     probe: &Probe,
 ) -> Result<FetchResponse, crate::domain::web::ports::FetchError> {
     let mut headers = context.headers.to_vec();
-    if probe.body.is_some()
+    if let Some(body) = &probe.body
         && !headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
     {
         headers.push((
             "content-type".to_string(),
-            "application/x-www-form-urlencoded".to_string(),
+            infer_content_type(body).to_string(),
         ));
     }
     let request = FetchRequest {
@@ -207,6 +215,17 @@ async fn probe_fetch(
         headers,
     };
     transport.fetch(&request).await
+}
+
+pub(crate) fn infer_content_type(body: &str) -> &'static str {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('<') {
+        "application/xml"
+    } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        "application/json"
+    } else {
+        "application/x-www-form-urlencoded"
+    }
 }
 
 /// Deterministic per-point canary token, so a finding and a test can name the
@@ -288,6 +307,7 @@ pub use authdiff::{AuthDiffCheck, JwtAlgNoneCheck};
 pub use cookies::{CookieCheck, CookieSignatureCheck};
 pub use debug::DebugExposeCheck;
 pub use headers::HeaderCheck;
+pub use lfi::LfiCheck;
 pub use path::PathCheck;
 pub use redirect::OpenRedirectCheck;
 pub use sqli::SqlInjectionCheck;
@@ -301,6 +321,7 @@ mod authdiff;
 mod cookies;
 mod debug;
 mod headers;
+mod lfi;
 mod path;
 mod redirect;
 mod sqli;

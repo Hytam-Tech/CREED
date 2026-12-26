@@ -62,9 +62,21 @@ impl CredentialVerifier {
     }
 
     pub(super) async fn verify_postgres(&self, target: &DbTarget) -> VerificationStatus {
+        // Resolve and verify the host is public before connecting, and connect
+        // directly to the verified IP to prevent SSRF / DNS rebinding into the
+        // operator's localhost or private network.
+        let addr = match require_public_host(&target.host, target.port).await {
+            Ok(addr) => addr,
+            Err(reason) => {
+                return VerificationStatus::Unverified(format!(
+                    "PostgreSQL probe blocked: {}",
+                    reason
+                ));
+            }
+        };
         let mut config = tokio_postgres::Config::new();
-        config.host(&target.host);
-        config.port(target.port);
+        config.host(addr.ip().to_string());
+        config.port(addr.port());
         config.user(target.user.as_deref().unwrap_or("postgres"));
         config.password(&target.pass);
         config.dbname(target.dbname.as_deref().unwrap_or("postgres"));
@@ -218,7 +230,13 @@ impl CredentialVerifier {
                 "AWS Access Key ID format valid (no matching Secret Key in this file)".to_string(),
             );
         };
-        verify_aws_sigv4(&self.client, value, &secret).await
+        let session_token = find_aws_session_token(ctx.text);
+        if value.starts_with("ASIA") && session_token.is_none() {
+            return VerificationStatus::Unverified(
+                "AWS temporary key (ASIA) requires AWS_SESSION_TOKEN in this file".to_string(),
+            );
+        }
+        verify_aws_sigv4(&self.client, value, &secret, session_token.as_deref()).await
     }
 
     pub(super) async fn verify_twilio(

@@ -270,7 +270,9 @@ impl ScanUseCase {
                                 break;
                             }
                             let path = Path::new(&entry.file_path);
-                            if !should_skip_path(path) && is_high_signal_file(path) {
+                            if !should_skip_path_with(path, self.include_docs)
+                                && is_high_signal_file(path)
+                            {
                                 matches.push(entry);
                                 stats.expanded_files += 1;
                                 added_for_repo += 1;
@@ -312,6 +314,13 @@ impl ScanUseCase {
         strict: bool,
         history_limit: usize,
     ) -> ScanStats {
+        if let Some(stats) = self
+            .execute_repo_local(repo_full_name, strict, history_limit)
+            .await
+        {
+            return stats;
+        }
+
         let started = Instant::now();
         let mut stats = ScanStats::default();
 
@@ -367,7 +376,7 @@ impl ScanUseCase {
 
         for item in entries {
             let path = Path::new(&item.file_path);
-            if should_skip_path(path) {
+            if should_skip_path_with(path, self.include_docs) {
                 stats.skipped_ignored += 1;
                 continue;
             }
